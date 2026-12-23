@@ -10,6 +10,16 @@ its differences are in the last section.
 Each claim is marked: **[device]** measured on the device, **[static]** read from
 code or a disassembly, **[design]** written but not yet run.
 
+## iOS versions
+
+All runs so far were on iOS 16.7.10 (20H350). iOS 16.7.16 (20H392) for the same
+iPad has the same XNU, byte for byte in every core kernel segment, and the same
+monitor image (SHA-256 `c463fae0…4691`) **[static, both firmware files
+compared]**. Only the bundled drivers differ. For the iOS side that moved one
+address the loader uses, a pointer slot in driver data; the loader now finds it
+at run time, and that search returned the expected slot on a 16.7.16 iPad
+**[device, read-only check]**. No start from iOS has been run on 16.7.16 yet.
+
 ## What works and what does not
 
 iPad 5, A9:
