@@ -58,11 +58,52 @@ Open on the A9:
 - The daily Orchard kernel does not carry the option yet. One branch on the
   current Orchard kernel that serves both starts ran from iOS on 23 December
   **[device]**; its start from DFU is not flown.
-- The cost of a handshake: a first figure is 44 timer ticks (about 1.85 µs at
-  24 MHz) per handshake, FP save included, averaged over 91,315 handshakes on
-  an idle desktop **[device, 23 December]**. Not a benchmark.
-- Off in that run, not tried from iOS: camera, video decoder, Touch ID (SEP),
-  suspend.
+- The hardware video decoder works after iOS: 300 frames of 720p H.264
+  decoded bit-identical to the software decoder **[device, 23 December]**.
+- Suspend: the storage driver refuses (`nvme: controller not stopped for
+  sleep: -16`), the kernel backs out and resumes cleanly. At boot the same
+  driver logs `failed to release ANS DMA slot 19` once. Whether a start from
+  DFU of this kernel suspends is not checked **[device, 23 December]**.
+- Touch ID: the SEP driver stays off after iOS. See "The SEP after iOS".
+- The camera driver loads; streaming was not tested (firmware file missing on
+  the test system).
+- Sound playback and charging were not exercised on 23 December.
+
+## Measured cost
+
+Run of 23 December 2026, iPad 5, iOS 16.7.16, desktop running, CPU at
+1.512 GHz **[device]**. The counter is the kernel's own, around the FP save
+and the handshake; the trap entry and exit around it are not included.
+
+| Phase | Handshakes | Per second | Each | CPU time, both cores |
+|---|---|---|---|---|
+| idle desktop, 60 s | 12,565 | 209 | 47.5 ticks, 1.98 µs | 0.021 % |
+| two SHA-256 workers, 5 min | 103,364 | 345 | 41.1 ticks, 1.71 µs | 0.030 % |
+| six workers on two cores, 2 min | 37,291 | 311 | 43.5 ticks, 1.81 µs | 0.028 % |
+
+No handshake was refused. 58,131 SHA-256 rounds over a 4 MB buffer gave no
+wrong result. 256 MB written to NVMe read back correctly. There is no
+comparison with a start from DFU of the same kernel yet.
+
+## The SEP after iOS
+
+Read on 23 December after a start from iOS, with nothing sent to the SEP
+**[device]**:
+
+| What | Value | Reading |
+|---|---|---|
+| PMGR power state of the SEP | `1400034f` | target on, actual state 4. With sepOS running after a cold boot the word is `4f0000ff` |
+| SEP CPU control (`+0x44`) | `0` | the register that holds the run bit |
+| `+0x28`, `+0xb88` | `0` | |
+| both mailbox status words | `00023301` | both directions empty |
+| TZ0, TZ1 | ranges as in the device tree, locked | SEP memory still protected |
+
+XNU's shutdown path tells sepOS "shutdown" before the loader's hook runs. These
+values fit a SEP that stopped after that notice, with no message in flight.
+They do not fit a live session waiting for a new kernel. Not proven: the same
+registers from a cold boot with sepOS running are needed for comparison. If it
+holds, the way to Touch ID is to start the SEP again as on a cold boot or a
+wake, and not to take over a running one.
 
 ## The problem
 
