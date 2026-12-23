@@ -21,10 +21,10 @@ at run time, and that search returned the expected slot on a 16.7.16 iPad
 **[device]**. The first start from iOS on 16.7.16 ran on 23 December 2026, to
 the desktop, with no cable **[device]**.
 
-iBoot does not put the kernel at the same physical address on every install.
-After a restore of the same iPad, the whole memory map (kernel, device tree,
-SEP firmware, boot arguments) was 0x80000 lower, with the same sizes
-**[device]**. Nothing may assume a physical address: the loader takes a fresh
+The kernel is not at the same physical address on every boot. On one install
+of iOS 16.7.16 the device tree was at `0x804a18000` on one boot and at
+`0x8040e0000` on another, and the kernel moves with it **[device]**.
+Nothing may assume a physical address: the loader takes a fresh
 copy of Apple's device tree before every start and m1n1 reads the map from it.
 
 ## What works and what does not
@@ -54,16 +54,20 @@ Open on the A9:
 
 - Sound: the speaker card registers (23 November); playback from an iOS start
   is not recorded as tested.
-- Suspend is built and not flown. No restart into another kernel.
+- No restart into another kernel.
 - The daily Orchard kernel does not carry the option yet. One branch on the
   current Orchard kernel that serves both starts ran from iOS on 23 December
   **[device]**; its start from DFU is not flown.
 - The hardware video decoder works after iOS: 300 frames of 720p H.264
   decoded bit-identical to the software decoder **[device, 23 December]**.
-- Suspend: the storage driver refuses (`nvme: controller not stopped for
-  sleep: -16`), the kernel backs out and resumes cleanly. At boot the same
-  driver logs `failed to release ANS DMA slot 19` once. Whether a start from
-  DFU of this kernel suspends is not checked **[device, 23 December]**.
+- Suspend: one cycle passed, 20 seconds in suspend-to-idle with a timer wake.
+  Storage and Wi-Fi came back and the monitor check stayed clean **[device,
+  23 December]**. It was refused before (`nvme: controller not stopped for
+  sleep: -16`) by a race in our PCIe driver, not by anything iOS leaves: the
+  driver looked up a device's port through bus number registers, which a PCI
+  rescan clears for a moment. A disk request that completed then never released
+  its slot. The fix is not in the patches here yet. Longer sleeps and wake by
+  button are not tested.
 - Touch ID: the SEP driver stays off after iOS. See "The SEP after iOS".
 - The camera driver loads; streaming was not tested (firmware file missing on
   the test system).
@@ -92,18 +96,20 @@ Read on 23 December after a start from iOS, with nothing sent to the SEP
 
 | What | Value | Reading |
 |---|---|---|
-| PMGR power state of the SEP | `1400034f` | target on, actual state 4. With sepOS running after a cold boot the word is `4f0000ff` |
+| PMGR power state of the SEP | `1400034f` | target on, actual state 4 (clock-gated), automatic gating on. With sepOS running after a cold boot the word is `4f0000ff` |
 | SEP CPU control (`+0x44`) | `0` | the register that holds the run bit |
 | `+0x28`, `+0xb88` | `0` | |
 | both mailbox status words | `00023301` | both directions empty |
 | TZ0, TZ1 | ranges as in the device tree, locked | SEP memory still protected |
 
-XNU's shutdown path tells sepOS "shutdown" before the loader's hook runs. These
-values fit a SEP that stopped after that notice, with no message in flight.
-They do not fit a live session waiting for a new kernel. Not proven: the same
-registers from a cold boot with sepOS running are needed for comparison. If it
-holds, the way to Touch ID is to start the SEP again as on a cold boot or a
-wake, and not to take over a running one.
+XNU's shutdown path tells sepOS "shutdown" before the loader's hook runs. What
+sepOS does after that is not known, and these values do not decide it.
+
+An earlier version of this page read them as a stopped SEP. That was wrong.
+State 4 is "clock-gated", and iOS leaves automatic clock gating on for this
+domain, so a SEP that is alive and idle looks the same. The values do show that
+no message is waiting in either direction. The registers `+0x28`, `+0x44` and
+`+0xb88` have no reference reading from a boot with sepOS running yet.
 
 ## The problem
 
