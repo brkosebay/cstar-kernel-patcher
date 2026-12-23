@@ -141,7 +141,8 @@ The design rule: one place for these fixes. m1n1's warm entry puts the machine
 back in the state iBoot leaves, from data per device, and the drivers stay as
 they are for a start from DFU. A driver patch is the last resort, for state
 m1n1 cannot produce (the SEP cannot be restarted, so its driver must attach to
-a running one).
+a running one). The proposed layout of that warm entry, its operations and the
+data a device supplies are in [M1N1-WARM-ENTRY.md](M1N1-WARM-ENTRY.md).
 
 We are not there yet. On the A9 the kernel series still has patches for the
 idle controls, cpufreq, the AOP, the PCIe storage controller, the charger and

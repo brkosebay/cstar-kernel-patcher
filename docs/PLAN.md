@@ -31,6 +31,8 @@ leaves the normal build unchanged, and pass the image check (no access to
 
 ### 2. Empty `kernel/devices/`
 
+The layout this moves towards is in [M1N1-WARM-ENTRY.md](M1N1-WARM-ENTRY.md).
+
 Today the iPad needs these driver patches for a start from iOS. Where each
 should go:
 

@@ -24,6 +24,9 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
   checks, from reversing it. Section 9 is the list a kernel must hold true.
 - [docs/PORTING.md](docs/PORTING.md): the steps for another device, with what
   to check at each.
+- [docs/M1N1-WARM-ENTRY.md](docs/M1N1-WARM-ENTRY.md): proposed layout of the
+  m1n1 warm entry, so that hardware fixes are data per device and drivers stay
+  unchanged.
 - [docs/PLAN.md](docs/PLAN.md): what comes next.
 
 ## What is here
