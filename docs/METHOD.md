@@ -19,8 +19,9 @@ iPad 5, A9:
   see the open list.
 - Orchard kernel with one extra config option, both cores, systemd on the
   installed root on NVMe (ext4, read-write) **[device, 22 November]**.
-- GPU, Wi-Fi, Bluetooth, touch, cpufreq, battery gauge and charger detection
-  work **[device]**. Most of that needs no driver change because m1n1 puts the
+- GPU, Wi-Fi, Bluetooth, touch, cpufreq up to 1.8 GHz, battery gauge, charging
+  and the AOP (always-on processor) work **[device; AOP, charging and the
+  cpufreq fix on 23 November]**. Most of that needs no driver change because m1n1 puts the
   hardware back first; several drivers do carry a patch for the start from iOS
   (see "Hardware after iOS").
 - Two-core soak: 11.15 million monitor handshakes in 8,673 s **[device,
@@ -29,12 +30,13 @@ iPad 5, A9:
 
 Open on the A9:
 
-- The AOP (always-on processor) crashed on the 22 November flight. A fix is
-  written and not flown.
-- The native display driver declines the pipe iOS left running; the screen runs
-  on the simple framebuffer.
-- No sound cards. Suspend is built and not flown. No restart into another
-  kernel.
+- The native display driver: it declined the pipe iOS left running on the
+  flight of 22 November, and the screen ran on the simple framebuffer. m1n1
+  has since gained a scanout hand-off; we have no log that shows the native
+  driver taking over.
+- Sound: the speaker card registers (23 November); playback from an iOS start
+  is not recorded as tested.
+- Suspend is built and not flown. No restart into another kernel.
 - The daily Orchard kernel does not carry the option yet. One branch that serves
   both the DFU start and the iOS start is built and not flown.
 - The cost of a handshake in Linux is not measured. Do not quote a figure.
@@ -148,7 +150,8 @@ We are not there yet. On the A9 the kernel series still has patches for the
 idle controls, cpufreq, the AOP, the PCIe storage controller, the charger and
 the display. The plan is to move them: register state into m1n1, coprocessors
 (AOP, SmartIO) by reloading their firmware from m1n1, the display by matching
-iBoot's state. None of that is flown. What iOS leaves behind on the A9, and
+iBoot's state. The moves are not flown; the fixes in the table below are, in
+the place the table names. What iOS leaves behind on the A9, and
 today's fix **[device unless marked]**:
 
 | Hardware | What iOS leaves | Fix | Where |
@@ -157,12 +160,12 @@ today's fix **[device unless marked]**:
 | GPU | hold bits set in the voltage sequencer; the SoC locks up when the GPU starts | release them | m1n1 |
 | GPIO | ten pins armed as interrupts; one stormed CPU0 | disarm them | m1n1 |
 | CPU idle | idle controls differ from the cold values; first deep idle never returns | write the cold values on each core | kernel |
-| cpufreq | voltage controller left off | re-enable | kernel [design] |
+| cpufreq | voltage controller (APSC) left off; the cluster stays on a low clock | re-enable | kernel; m1n1 also restores the CPU performance state |
 | Touch | needs calibration data from the device tree step | run Orchard's normal step | m1n1 |
-| Charger | input limit from the wrong USB identity | use Orchard's identity | m1n1 |
-| SmartIO | still running | stop step written, not confirmed | m1n1 [design] |
-| AOP | still running | warm handoff in the driver; crashed on the last flight | kernel, open |
-| Display | pipe left running | simple framebuffer works; native driver declines | open |
+| Charger | input-suspend bit left set; also an input limit from the wrong USB identity | clear the bit at probe; use Orchard's USB identity | kernel; m1n1 |
+| SmartIO | still running | quiesce its mailboxes, then stop its CPU; the step runs, its effect was not checked separately | m1n1 |
+| AOP | still running, with SPI channels active | m1n1 stops the channels, checks the stopped state and passes a certificate; the driver then takes the AOP over. Crashed on 22 November, works since 23 November | m1n1 and kernel |
+| Display | pipe left running | simple framebuffer works; m1n1 hands the scanout off in the cold state; native driver taking over is not confirmed | m1n1, open |
 
 ## Differences on the A8 (iPod touch 6)
 

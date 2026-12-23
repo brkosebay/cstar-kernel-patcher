@@ -16,7 +16,7 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
 
 | Device | Chip | iOS, access | State |
 |---|---|---|---|
-| iPad 5 (J71t) | A9, 16K pages | 16.7.10, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch. Open: AOP, native display, audio, suspend |
+| iPad 5 (J71t) | A9, 16K pages | 16.7.10, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Open: native display, audio untested, suspend |
 | iPod touch 6 (N102) | A8, 4K pages | 12.5.8, Amethyst | Shell over USB on one core, from RAM, with a computer. Open: storage, second core, install |
 
 - [docs/METHOD.md](docs/METHOD.md): how it works, and the evidence.
@@ -43,6 +43,9 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
 - `handover/`: the hand-over format between the iOS side, m1n1 and Linux. Not
   written yet; requirements are in the plan.
 - `docs/`: the method and the plan.
+- [`a10/`](a10/README.md): the attempt to do the same on the A10 (iPhone 7),
+  where a hardware lock (KTRR) replaces the monitor. No way was found. The
+  full research notes are there for anyone who wants to continue.
 
 The patch series are a record of what ran, exported from our working branches.
 They do not apply to current Orchard main. Bringing them onto the current
@@ -50,8 +53,9 @@ kernel is the first item of the plan.
 
 ## Rules of this repository
 
-- No Apple code, firmware or images. Addresses, sizes and checksums of one's
-  own device's kernel are data and are allowed.
+- No Apple binaries, firmware or images. Addresses, sizes and checksums of
+  one's own device's kernel are data and are allowed. The research notes quote
+  short annotated excerpts of disassembly, for analysis only.
 - No exploits. The user jailbreaks first; the loader uses the jailbreak's
   kernel access.
 - Commits follow Orchard's rules: one topic each, `Assisted-by: LLM` when an
