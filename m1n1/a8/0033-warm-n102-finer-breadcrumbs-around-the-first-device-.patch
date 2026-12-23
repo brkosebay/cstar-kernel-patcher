@@ -1,0 +1,38 @@
+From 35f149974b640ac8d3bfed4d1cc29a2723909d55 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Tue, 24 Nov 2026 15:03:25 +0100
+Subject: [PATCH 33/41] warm: n102: finer breadcrumbs around the first
+ device-tree walk
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/startup.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/startup.c b/src/startup.c
+index 9d8bf7d..2c387c1 100644
+--- a/src/startup.c
++++ b/src/startup.c
+@@ -180,15 +180,18 @@ void _start_c(void *boot_args, void *base)
+     N102_CRUMB(0x440);
+     boot_args_addr = (u64)boot_args;
+     memcpy(&cur_boot_args, boot_args, sizeof(cur_boot_args));
++    N102_CRUMB(0x460);
+ 
+     adt =
+         (void *)(((u64)cur_boot_args.devtree) - cur_boot_args.virt_base + cur_boot_args.phys_base);
+ 
+ #ifndef BRINGUP
+     int node = adt_path_offset(adt, "/cpus");
++    N102_CRUMB(0x5c0);
+     if (node >= 0) {
+         ADT_FOREACH_CHILD(adt, node)
+         {
++            N102_CRUMB(0x5e0);
+             const char *state = adt_getprop(adt, node, "state", NULL);
+             if (!state)
+                 continue;
+-- 
+2.49.0
+

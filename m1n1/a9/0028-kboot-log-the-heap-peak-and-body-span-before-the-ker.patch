@@ -1,0 +1,35 @@
+From a4a98fda8b746b77b47451b8977e9abdf2badbd4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Mon, 23 Nov 2026 15:17:27 +0100
+Subject: [PATCH 28/30] kboot: log the heap peak and body span before the
+ kernel starts
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index b54e1bb..64ce6d0 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -3505,6 +3505,15 @@ int kboot_boot(void *kernel)
+     printf("Setting SMP mode to WFE...\n");
+     smp_set_wfe_mode(true);
+     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
++    {
++        /* The heap never frees, so its current top is the peak. Body plus heap is the span a
++         * loader must reserve. */
++        extern u8 _base[];
++        u64 top = (u64)heapblock_alloc(0);
++        printf("Heap peak: %ld KiB above top_of_kernel_data %#lx; body span %ld KiB from %p\n",
++               (top - cur_boot_args.top_of_kernel_data) >> 10, cur_boot_args.top_of_kernel_data,
++               (top - (u64)_base) >> 10, _base);
++    }
+ 
+     next_stage.entry = kernel;
+     next_stage.args[0] = (u64)dt;
+-- 
+2.49.0
+

@@ -1,0 +1,490 @@
+From c628b4aa32c737a515010956bb74fb3a75d5489e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 23:26:54 +0100
+Subject: [PATCH 18/41] warm: normalize retained J71t AOP SPI state
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ Makefile           |   2 +-
+ src/warm_aop.c     | 427 +++++++++++++++++++++++++++++++++++++++++++++
+ src/warm_quiesce.c |   1 +
+ src/warm_quiesce.h |   3 +
+ 4 files changed, 432 insertions(+), 1 deletion(-)
+ create mode 100644 src/warm_aop.c
+
+diff --git a/Makefile b/Makefile
+index d70e37c..bb9a4f4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -220,7 +220,7 @@ FP_OBJECTS := \
+ MONITOR_OBJS := build/monitor_stub.o
+ 
+ ifeq ($(WARM_ENTRY),1)
+-OBJECTS += warm_quiesce.o cstar_plan.o cstar_loader.o
++OBJECTS += warm_quiesce.o warm_aop.o cstar_plan.o cstar_loader.o
+ endif
+ 
+ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+new file mode 100644
+index 0000000..a0d9d95
+--- /dev/null
++++ b/src/warm_aop.c
+@@ -0,0 +1,427 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "warm_quiesce.h"
++#include "adt.h"
++#include "pmgr.h"
++#include "soc.h"
++#include "types.h"
++#include "utils.h"
++
++/*
++ * J71t AOP handoff.
++ *
++ * XNU's orderly reboot has already quiesced and stopped the AOP before the
++ * final platform halt callback enters m1n1.  The CPU and mailboxes therefore
++ * arrive stopped, but the AOP-private SPI0 scheduler and interrupt controller
++ * retain the old firmware's channels.  Starting a fresh image in that state
++ * was proven to enter AOPSPIMaster_channelFaultIRQ (DFAR 0x4c).
++ *
++ * This is the release6 wake16 sequence, moved before Linux: require the
++ * already-stopped wrapper, isolate and drain both mailboxes, mask IRQ 0x10014,
++ * reset the SPI controller, stop every running periodic channel (channel 3
++ * first), reset it again, require a 150 ms quiet window, acknowledge and reset
++ * the private INTC.  The Linux driver remains the only firmware loader.
++ */
++
++#define AOP_PATH "/arm-io/aop"
++
++#define AOP_REMAP_ENABLE 0x0038
++#define AOP_CPU_CONTROL  0x0044
++#define AOP_CPU_RUN      BIT(4)
++#define AOP_INBOX_MASK   0x0c00
++#define AOP_OUTBOX_MASK  0x4000
++#define AOP_INBOX_CTRL   0x4008
++#define AOP_INBOX_DATA   0x4018
++#define AOP_OUTBOX_CTRL  0x4020
++#define AOP_OUTBOX_DATA  0x4038
++#define AOP_MBOX_ENABLE  BIT(0)
++#define AOP_MBOX_EMPTY   BIT(17)
++#define AOP_MBOX_FAULTS  GENMASK(19, 18)
++
++#define AOP_INTC_RESET   0x0808
++#define AOP_INTC_ACK     0x0980
++#define AOP_INTC_DISABLE 0x0a00
++#define AOP_INTC_SPI0    BIT(20)
++
++#define AOP_SPI0_BASE    0x210100000ULL
++#define SPI0_CONTROL     0x000
++#define SPI0_CLOCK       0x008
++#define SPI0_SCM_LO      0x00c
++#define SPI0_SCM_HI      0x010
++#define SPI0_CHANNELS    16
++#define SPI0_CH_BASE     0x100
++#define SPI0_CH_STRIDE   0x080
++#define SPI0_CH_CTL      0x00
++#define SPI0_CH_ROUTE    0x04
++#define SPI0_CH_RATE     0x08
++#define SPI0_CH_CFG      0x0c
++#define SPI0_CH_INTERVAL 0x10
++#define SPI0_CH_CURSOR   0x14
++#define SPI0_CH_DESC     0x18
++#define SPI0_FAULT0      0x8d0
++#define SPI0_FAULT1      0x8d4
++
++#define SPI0_RESET       BIT(8)
++#define SPI0_ENABLE      BIT(0)
++#define SPI0_CH_RUN      BIT(0)
++#define SPI0_CH_IDLE     BIT(1)
++#define SPI0_CH_IRQ0     BIT(6)
++#define SPI0_CH_IRQ1     BIT(8)
++#define SPI0_CH_STOP     0x411
++#define SPI0_CH_CLASS0   0x450
++#define SPI0_CH_CLASS1   0x510
++#define SPI0_CH_ACK      BIT(5)
++
++#define SPI0_MPU_CHANNEL        3
++#define SPI0_PHOSPHORUS_CHANNEL 7
++#define SPI0_MPU_ROUTE          0x00000010
++#define SPI0_PHOSPHORUS_ROUTE   0x00000040
++#define SPI0_PERIODIC_RATE      0x019000c8
++#define SPI0_PERIODIC_CFG       0x00200009
++#define SPI0_STABLE_CTL         0x00010404
++#define SPI0_STABLE_MASK        0x00ffffbf
++
++#define SPI0_IDLE_SLICES 20
++#define SPI0_QUIET_SAMPLES 31
++
++/* ADT PMGR device IDs on S8000/S8003, in the proven observation order. */
++static const u32 aop_domains[] = {44, 42, 47, 45, 46, 74};
++
++struct spi0_channel {
++    u32 ctl;
++    u32 route;
++    u32 rate;
++    u32 cfg;
++    u32 interval;
++    u32 cursor;
++    u32 desc;
++};
++
++static u64 spi0_channel_base(unsigned int channel)
++{
++    return AOP_SPI0_BASE + SPI0_CH_BASE + SPI0_CH_STRIDE * channel;
++}
++
++static void spi0_channel_read(unsigned int channel, struct spi0_channel *state)
++{
++    u64 base = spi0_channel_base(channel);
++
++    state->ctl = read32(base + SPI0_CH_CTL);
++    state->route = read32(base + SPI0_CH_ROUTE);
++    state->rate = read32(base + SPI0_CH_RATE);
++    state->cfg = read32(base + SPI0_CH_CFG);
++    state->interval = read32(base + SPI0_CH_INTERVAL);
++    state->cursor = read32(base + SPI0_CH_CURSOR);
++    state->desc = read32(base + SPI0_CH_DESC);
++}
++
++static bool spi0_faults_clear(void)
++{
++    return !read32(AOP_SPI0_BASE + SPI0_SCM_LO) &&
++           !read32(AOP_SPI0_BASE + SPI0_SCM_HI) &&
++           !read32(AOP_SPI0_BASE + SPI0_FAULT0) &&
++           !read32(AOP_SPI0_BASE + SPI0_FAULT1);
++}
++
++static bool spi0_controller_reset(const char *stage)
++{
++    u64 control = AOP_SPI0_BASE + SPI0_CONTROL;
++    u32 saved = read32(control);
++    u32 base = saved & ~(SPI0_RESET | SPI0_ENABLE);
++    u32 value = 0;
++
++    printf("warm AOP: %s reset ctl=%#x clk=%#x fault=%#x/%#x\n", stage, saved,
++           read32(AOP_SPI0_BASE + SPI0_CLOCK), read32(AOP_SPI0_BASE + SPI0_FAULT0),
++           read32(AOP_SPI0_BASE + SPI0_FAULT1));
++    write32(control, base | SPI0_RESET);
++    for (u32 i = 0; i < 1000; i++) {
++        value = read32(control);
++        if (value & SPI0_RESET)
++            break;
++        udelay(1);
++    }
++    if (!(value & SPI0_RESET)) {
++        write32(control, saved);
++        printf("warm AOP: %s reset bit did not assert\n", stage);
++        return false;
++    }
++    for (u32 i = 0; i < 1000; i++) {
++        value = read32(control);
++        if (!(value & SPI0_ENABLE))
++            break;
++        udelay(1);
++    }
++    if (value & SPI0_ENABLE) {
++        write32(control, saved);
++        printf("warm AOP: %s controller stayed enabled\n", stage);
++        return false;
++    }
++    udelay(100);
++    write32(control, base);
++    udelay(100);
++    write32(control, saved);
++    (void)read32(control);
++    return true;
++}
++
++static bool spi0_stable_stopped(unsigned int channel, const struct spi0_channel *before,
++                                u32 stop, const struct spi0_channel *first, u32 scm_lo,
++                                u32 scm_hi, u32 fault0, u32 fault1)
++{
++    u32 route;
++
++    if (channel == SPI0_MPU_CHANNEL)
++        route = SPI0_MPU_ROUTE;
++    else if (channel == SPI0_PHOSPHORUS_CHANNEL)
++        route = SPI0_PHOSPHORUS_ROUTE;
++    else
++        return false;
++    if (!(before->ctl & SPI0_CH_RUN) || before->route != route ||
++        before->rate != SPI0_PERIODIC_RATE || before->cfg != SPI0_PERIODIC_CFG ||
++        before->desc || (stop & SPI0_CH_RUN))
++        return false;
++    if ((first->ctl & SPI0_STABLE_MASK) != SPI0_STABLE_CTL ||
++        (first->ctl & (SPI0_CH_RUN | SPI0_CH_IDLE | SPI0_CH_IRQ1)))
++        return false;
++    if ((scm_lo != 0 && scm_lo != 3) || scm_hi || fault0 || fault1 ||
++        first->cfg != SPI0_PERIODIC_CFG || first->cursor || !first->interval)
++        return false;
++    return true;
++}
++
++static bool spi0_channel_verify(unsigned int channel, bool stable)
++{
++    struct spi0_channel state;
++    u32 pending = BIT(2 * channel);
++
++    spi0_channel_read(channel, &state);
++    if (state.ctl & (SPI0_CH_RUN | SPI0_CH_IRQ0 | SPI0_CH_IRQ1))
++        return false;
++    if (!(state.ctl & SPI0_CH_IDLE) && !stable)
++        return false;
++    if (state.desc || ((read32(AOP_SPI0_BASE + SPI0_FAULT0) |
++                        read32(AOP_SPI0_BASE + SPI0_FAULT1)) & pending))
++        return false;
++    return true;
++}
++
++static bool spi0_channel_stop(unsigned int channel, bool *stable)
++{
++    u64 base = spi0_channel_base(channel);
++    struct spi0_channel before, first, sample;
++    u32 stop, first_scm_lo = 0, first_scm_hi = 0, first_fault0 = 0, first_fault1 = 0;
++    bool idle = false, unchanged = true;
++
++    *stable = false;
++    spi0_channel_read(channel, &before);
++    stop = before.ctl & ~SPI0_CH_STOP;
++    write32(base + SPI0_CH_CTL, stop);
++
++    for (u32 i = 0; i < SPI0_IDLE_SLICES; i++) {
++        udelay(1000);
++        spi0_channel_read(channel, &sample);
++        u32 scm_lo = read32(AOP_SPI0_BASE + SPI0_SCM_LO);
++        u32 scm_hi = read32(AOP_SPI0_BASE + SPI0_SCM_HI);
++        u32 fault0 = read32(AOP_SPI0_BASE + SPI0_FAULT0);
++        u32 fault1 = read32(AOP_SPI0_BASE + SPI0_FAULT1);
++        if (!i) {
++            first = sample;
++            first_scm_lo = scm_lo;
++            first_scm_hi = scm_hi;
++            first_fault0 = fault0;
++            first_fault1 = fault1;
++        } else if (sample.ctl != first.ctl || sample.cfg != first.cfg ||
++                   sample.interval != first.interval || sample.cursor != first.cursor ||
++                   scm_lo != first_scm_lo || scm_hi != first_scm_hi ||
++                   fault0 != first_fault0 || fault1 != first_fault1) {
++            unchanged = false;
++        }
++        if (sample.ctl & SPI0_CH_IDLE) {
++            idle = true;
++            break;
++        }
++    }
++
++    if (!idle && unchanged)
++        *stable = spi0_stable_stopped(channel, &before, stop, &first, first_scm_lo,
++                                      first_scm_hi, first_fault0, first_fault1);
++    if (!idle && !*stable) {
++        printf("warm AOP: SPI0 channel %u did not reach proven stopped state\n", channel);
++        return false;
++    }
++
++    write32(base + SPI0_CH_CTL, read32(base + SPI0_CH_CTL) & ~SPI0_CH_CLASS0);
++    write32(base + SPI0_CH_CTL, read32(base + SPI0_CH_CTL) & ~SPI0_CH_CLASS1);
++    write32(base + SPI0_CH_DESC, 0);
++    write32(base + SPI0_CH_CFG, read32(base + SPI0_CH_CFG) | SPI0_CH_ACK);
++    if (!spi0_channel_verify(channel, *stable)) {
++        printf("warm AOP: SPI0 channel %u teardown verification failed\n", channel);
++        return false;
++    }
++    printf("warm AOP: SPI0 channel %u stopped (%s)\n", channel,
++           *stable ? "stable reset-only state" : "idle");
++    return true;
++}
++
++static bool aop_mailbox_drain(u64 wrapper, u32 ctrl, u32 data, const char *name)
++{
++    for (u32 i = 0; i < 64; i++) {
++        u32 value = read32(wrapper + ctrl);
++        if (value & AOP_MBOX_FAULTS) {
++            printf("warm AOP: %s mailbox fault %#x\n", name, value);
++            return false;
++        }
++        if (value & AOP_MBOX_EMPTY)
++            return true;
++        (void)read64(wrapper + data);
++    }
++    printf("warm AOP: %s mailbox did not drain\n", name);
++    return false;
++}
++
++static bool aop_release_state(u64 wrapper, u64 control)
++{
++    u32 cpu = read32(wrapper + AOP_CPU_CONTROL);
++    u32 autoboot = read32(control);
++    u32 inbox = read32(wrapper + AOP_INBOX_CTRL);
++    u32 outbox = read32(wrapper + AOP_OUTBOX_CTRL);
++
++    printf("warm AOP: stopped-state cpu=%#x auto=%#x inbox=%#x outbox=%#x remap=%#x\n",
++           cpu, autoboot, inbox, outbox, read32(wrapper + AOP_REMAP_ENABLE));
++    if ((cpu & AOP_CPU_RUN) || autoboot ||
++        ((inbox | outbox) & AOP_MBOX_FAULTS)) {
++        printf("warm AOP: XNU did not leave the certified stopped state; nothing touched\n");
++        return false;
++    }
++
++    write32(wrapper + AOP_OUTBOX_CTRL, outbox & ~AOP_MBOX_ENABLE);
++    write32(wrapper + AOP_OUTBOX_MASK, 0x1111);
++    write32(wrapper + AOP_INBOX_MASK, 0x1111);
++    (void)read32(wrapper + AOP_INBOX_MASK);
++    if (!aop_mailbox_drain(wrapper, AOP_INBOX_CTRL, AOP_INBOX_DATA, "inbox") ||
++        !aop_mailbox_drain(wrapper, AOP_OUTBOX_CTRL, AOP_OUTBOX_DATA, "outbox"))
++        return false;
++    return !(read32(wrapper + AOP_CPU_CONTROL) & AOP_CPU_RUN) && !read32(control);
++}
++
++static int aop_domains_hold(u32 saved[ARRAY_SIZE(aop_domains)])
++{
++    for (size_t i = 0; i < ARRAY_SIZE(aop_domains); i++) {
++        int ret = pmgr_ps_hold_active(aop_domains[i], &saved[i]);
++        if (ret != 1) {
++            printf("warm AOP: PMGR device %u unavailable (%d)\n", aop_domains[i], ret);
++            while (i--)
++                pmgr_ps_release(aop_domains[i], saved[i]);
++            return -1;
++        }
++    }
++    return 0;
++}
++
++static void aop_domains_release(const u32 saved[ARRAY_SIZE(aop_domains)])
++{
++    for (size_t i = ARRAY_SIZE(aop_domains); i-- > 0;)
++        pmgr_ps_release(aop_domains[i], saved[i]);
++}
++
++int warm_aop_normalize(void)
++{
++    int path[8];
++    u64 wrapper, control;
++    u32 saved[ARRAY_SIZE(aop_domains)];
++    struct spi0_channel channels[SPI0_CHANNELS];
++    u32 selected = BIT(SPI0_MPU_CHANNEL), stable = 0;
++    int ret = -1;
++
++    if (chip_id != S8003 || board_id != 0x10)
++        return 0;
++    if (adt_path_offset_trace(adt, AOP_PATH, path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &wrapper, NULL) < 0 ||
++        adt_get_reg(adt, path, "reg", 2, &control, NULL) < 0 ||
++        wrapper != 0x210800000ULL || control != 0x210000600ULL) {
++        printf("warm AOP: J71t register contract missing\n");
++        return -1;
++    }
++    if (aop_domains_hold(saved))
++        return -1;
++
++    if (!aop_release_state(wrapper, control))
++        goto out;
++
++    write32(wrapper + AOP_INTC_DISABLE, AOP_INTC_SPI0);
++    if (!(read32(wrapper + AOP_INTC_DISABLE) & AOP_INTC_SPI0)) {
++        printf("warm AOP: INTC source 0x10014 did not mask\n");
++        goto out;
++    }
++    if (!spi0_controller_reset("initial"))
++        goto out;
++
++    for (unsigned int channel = 0; channel < SPI0_CHANNELS; channel++) {
++        spi0_channel_read(channel, &channels[channel]);
++        if (channel != SPI0_MPU_CHANNEL && (channels[channel].ctl & SPI0_CH_RUN) &&
++            channels[channel].interval)
++            selected |= BIT(channel);
++    }
++    printf("warm AOP: SPI0 teardown selected=%#x order=3-then-ascending\n", selected);
++    for (unsigned int pass = 0; pass <= SPI0_CHANNELS; pass++) {
++        unsigned int channel = pass ? pass - 1 : SPI0_MPU_CHANNEL;
++        if (pass && channel == SPI0_MPU_CHANNEL)
++            continue;
++        if (!(selected & BIT(channel)))
++            continue;
++        bool channel_stable;
++        if (!spi0_channel_stop(channel, &channel_stable))
++            goto out;
++        if (channel_stable)
++            stable |= BIT(channel);
++    }
++
++    if (!spi0_controller_reset("post-teardown") || !spi0_faults_clear()) {
++        printf("warm AOP: post-teardown SPI0 state is not quiet\n");
++        goto out;
++    }
++    for (unsigned int channel = 0; channel < SPI0_CHANNELS; channel++)
++        if ((selected & BIT(channel)) &&
++            !spi0_channel_verify(channel, stable & BIT(channel))) {
++            printf("warm AOP: channel %u changed after post-reset\n", channel);
++            goto out;
++        }
++
++    for (u32 sample = 0; sample < SPI0_QUIET_SAMPLES; sample++) {
++        if (sample)
++            udelay(5000);
++        if (!spi0_faults_clear()) {
++            printf("warm AOP: quiet window reasserted at sample %u\n", sample);
++            goto out;
++        }
++    }
++
++    write32(wrapper + AOP_INTC_ACK, AOP_INTC_SPI0);
++    (void)read32(wrapper + AOP_INTC_ACK);
++    write32(wrapper + AOP_INTC_RESET, 1);
++    (void)read32(wrapper + AOP_INTC_RESET);
++    write32(wrapper + AOP_INTC_RESET, 0);
++    if (read32(wrapper + AOP_INTC_RESET) || !spi0_faults_clear()) {
++        printf("warm AOP: INTC reset or final SPI0 gate failed\n");
++        goto out;
++    }
++    for (unsigned int channel = 0; channel < SPI0_CHANNELS; channel++)
++        if ((selected & BIT(channel)) &&
++            !spi0_channel_verify(channel, stable & BIT(channel))) {
++            printf("warm AOP: channel %u changed after INTC reset\n", channel);
++            goto out;
++        }
++    if ((read32(wrapper + AOP_CPU_CONTROL) & AOP_CPU_RUN) || read32(control) ||
++        ((read32(wrapper + AOP_INBOX_CTRL) | read32(wrapper + AOP_OUTBOX_CTRL)) &
++         AOP_MBOX_FAULTS)) {
++        printf("warm AOP: wrapper changed before release\n");
++        goto out;
++    }
++    printf("warm AOP: certified stopped state normalized; selected=%#x stable=%#x\n",
++           selected, stable);
++    ret = 1;
++
++out:
++    aop_domains_release(saved);
++    return ret;
++}
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 7b60f7b..59c5527 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -824,6 +824,7 @@ static const struct warm_quiesce_step steps_s8000[] = {
+     {"PMGR save latch restored", pmgr_save_latch_restore},
+     {"GPU PLL5 restored", s8003_gpu_pll_restore},
+     {"Clock sources restored", clk_sources_restore},
++    {"AOP SPI0/INTC normalized", warm_aop_normalize},
+ };
+ 
+ static const struct {
+diff --git a/src/warm_quiesce.h b/src/warm_quiesce.h
+index 8702fa5..e1faa20 100644
+--- a/src/warm_quiesce.h
++++ b/src/warm_quiesce.h
+@@ -29,6 +29,9 @@ struct warm_quiesce_step {
+  * hands the machine to the kernel, in place of the cold hardware init. */
+ void warm_quiesce(void);
+ 
++/* J71t: turn XNU's quiesced AOP/SPI0 handoff into the cold loader state. */
++int warm_aop_normalize(void);
++
+ /*
+  * Puts back the PCIe application clock only, the one clock source the storage
+  * controller needs.  For a storage start that runs before warm_quiesce().
+-- 
+2.49.0
+

@@ -1,0 +1,258 @@
+From 7752f6ac6325ae6eb89bf7717dea898bd3b5c37b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Thu, 19 Nov 2026 21:14:18 +0100
+Subject: [PATCH 10/41] warm: SmartIO stop: an automatically gated power state
+ is on
+
+On both flights of the first version the step printed
+
+  /arm-io/sio: power state 90 is 0x1400024f (not active), CPU cannot run
+
+and did nothing; the kernel then found the SmartIO CPU running.
+
+0x1400024f is target 0xf with automatic gating enabled (bit 28).  "Actual"
+(bits 7:4) reads 4 because the idle block is clock gated at that moment.
+iBoot leaves 0x0f0000ff for the same states.  The domain is on: the kernel
+read the run bit through it in the same boots, and pmgr_init() of the cold
+path already counts "auto enabled or target active" as on.
+
+- warm_pmgr.inc.c: pmgr_ps_hold_active() / pmgr_ps_release().  A state with
+  target 0xf and automatic gating is switched to plain active with
+  pmgr_set_mode() (what the kernel's pmgr-pwrstate driver does before a
+  device is used; iOS's A7IOP power-on asks its provider for clock and
+  power before it reads the block) and gets its automatic gating back
+  afterwards.  A state whose target is not 0xf is off and is not written.
+- sio_cpu_stop(): holds every state the ADT node names (SIO, SIO_BUSIF),
+  touches the block only if all became active, clears the run bit, switches
+  the firmware window off, releases the states.  One line before each
+  access.
+
+The cold path does not use any of this.  WARM_SIO_STOP=0 still builds the
+body without the step.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/pmgr.c         |  54 +++++++++++++++++++++++
+ src/pmgr.h         |   3 ++
+ src/warm_quiesce.c | 105 ++++++++++++++++++++++++++++++++-------------
+ 3 files changed, 132 insertions(+), 30 deletions(-)
+
+diff --git a/src/pmgr.c b/src/pmgr.c
+index 667305b..18baa98 100644
+--- a/src/pmgr.c
++++ b/src/pmgr.c
+@@ -527,6 +527,60 @@ u8 pmgr_ps_actual(u32 raw)
+ {
+     return FIELD_GET(PMGR_PS_ACTUAL, raw);
+ }
++
++static uintptr_t pmgr_ps_addr(u32 id)
++{
++    const struct pmgr_device *device;
++    u16 dev_id = FIELD_GET(PMGR_DEVICE_ID, id);
++
++    if (!pmgr_initialized || !dev_id || pmgr_find_device(dev_id, &device) ||
++        (device->flags & PMGR_FLAG_VIRTUAL))
++        return 0;
++    return pmgr_device_get_addr(FIELD_GET(PMGR_DIE_ID, id), device);
++}
++
++/*
++ * Hold one power state active while its block is used.
++ *
++ * iOS leaves the states of its idle devices in automatic gating: target 0xf
++ * with PMGR_AUTO_ENABLE, where "actual" reads 4 (clock gated) while nothing
++ * uses the block.  That is an ON domain, not an off one.  As the kernel's
++ * driver does before it lets a device be used, switch the automatic gating
++ * off and wait until "actual" is 0xf.  A state whose target is not 0xf is off
++ * and is left alone.
++ *
++ * Returns 1 if the state is active on return (*saved = the register before),
++ * 0 if it is off (nothing written), <0 if it did not become active (the
++ * register is put back).  The caller must not touch the block unless 1.
++ */
++int pmgr_ps_hold_active(u32 id, u32 *saved)
++{
++    uintptr_t addr = pmgr_ps_addr(id);
++    if (!addr)
++        return -1;
++
++    u32 raw = read32(addr);
++    *saved = raw;
++    if (FIELD_GET(PMGR_PS_TARGET, raw) != PMGR_PS_ACTIVE)
++        return 0;
++    if (!(raw & PMGR_AUTO_ENABLE))
++        return FIELD_GET(PMGR_PS_ACTUAL, raw) == PMGR_PS_ACTIVE ? 1 : 0;
++
++    if (pmgr_set_mode(addr, PMGR_PS_ACTIVE) < 0) {
++        pmgr_ps_release(id, raw);
++        return -1;
++    }
++    return 1;
++}
++
++/* Give a state held by pmgr_ps_hold_active() its automatic gating back.
++ * Only that bit is restored; the target was 0xf before and still is. */
++void pmgr_ps_release(u32 id, u32 saved)
++{
++    uintptr_t addr = pmgr_ps_addr(id);
++    if (addr && (saved & PMGR_AUTO_ENABLE))
++        mask32(addr, PMGR_AUTO_ENABLE | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED, PMGR_AUTO_ENABLE);
++}
+ #endif
+ 
+ u32 pmgr_get_feature(const char *name)
+diff --git a/src/pmgr.h b/src/pmgr.h
+index dcdd0bf..610e982 100644
+--- a/src/pmgr.h
++++ b/src/pmgr.h
+@@ -36,5 +36,8 @@ u32 pmgr_get_feature(const char *name);
+ /* Read-only PS register access (0: raw valid, 1: virtual device, <0: error). */
+ int pmgr_get_ps_raw(u32 id, u32 *raw);
+ u8 pmgr_ps_actual(u32 raw);
++/* 1: active, block usable (*saved = register before); 0: off; <0: failed */
++int pmgr_ps_hold_active(u32 id, u32 *saved);
++void pmgr_ps_release(u32 id, u32 saved);
+ 
+ #endif
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 3974ff2..f4f68a1 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -100,16 +100,29 @@ static int gpio_irqs_off(void)
+  * running one: the power-domain reset it tries first does not clear the run
+  * bit (iPad 5, entered from iOS 16.7.10: "SmartIO CPU is already running").
+  *
+- * Stop it the way iOS (AppleA7IOP::setCPURun(false)) and the kernel's driver
+- * stop it: clear the run bit of the CPU control register.  Then switch the
+- * firmware window off, as it is before anything has mapped an image.  The
+- * register block answers only while its power domain is active, so that is
+- * checked first; a domain that is not active has no running CPU.
++ * Power.  iOS leaves both power states of the block (ADT clock-gates: SIO,
++ * SIO_BUSIF) as 0x1400024f: target 0xf, automatic gating on, "actual" 4
++ * because the block is idle at that moment.  iBoot leaves 0x0f0000ff.  The
++ * first version of this step took "actual != 0xf" for "off" and did nothing
++ * (two flights).  The domain is on; the kernel read the run bit through it
++ * in the same boots.  iOS requests clock and power from its provider before
++ * it reads the block (AppleA7IOP power-on, then isCPURunning), the kernel
++ * switches the automatic gating off and waits for "actual" 0xf.  This step
++ * does the latter with every state the node names, and touches the block
++ * only if all of them are then active.
++ *
++ * Stop.  As iOS (AppleA7IOPV2::setCPURun(false)) and the kernel's driver do:
++ * clear the run bit of the CPU control register, then switch the firmware
++ * window off, as it is before anything has mapped an image.  Afterwards the
++ * automatic gating is given back, so PMGR is as the flown kernels found it.
++ *
++ * A line is printed before every access: if one hangs, the last line on the
++ * screen names it.
+  */
+ #define SIO_REMAP_ENABLE 0x38
+ #define SIO_CPU_CONTROL  0x44
+ #define SIO_CPU_RUN      BIT(4)
+-#define PS_ACTIVE        0xf
++#define SIO_MAX_GATES    4
+ 
+ #ifndef WARM_NO_SIO_STOP
+ static int sio_cpu_stop(void)
+@@ -123,40 +136,72 @@ static int sio_cpu_stop(void)
+     u64 base;
+     u32 len = 0;
+     const u32 *gates = adt_getprop(adt, node, "clock-gates", &len);
+-    if (adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0 || !gates || len < sizeof(u32)) {
++    size_t ngates = len / sizeof(u32);
++    if (adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0 || !gates || !ngates ||
++        ngates > SIO_MAX_GATES) {
+         printf("warm quiesce: %s: no register block or clock gates, skipped\n", path);
+         return -1;
+     }
+-    for (size_t i = 0; i < len / sizeof(u32); i++) {
+-        u32 raw;
+-        int ret = pmgr_get_ps_raw(gates[i], &raw);
+-        if (ret > 0)
++
++    u32 saved[SIO_MAX_GATES];
++    size_t held = 0;
++    int ret = 0;
++    for (; held < ngates; held++) {
++        u32 before = 0;
++        int readable = pmgr_get_ps_raw(gates[held], &before);
++        if (readable > 0) { /* a virtual device has no register */
++            saved[held] = 0;
+             continue;
+-        if (ret < 0) {
+-            printf("warm quiesce: %s: power state %u not readable, skipped\n", path, gates[i]);
+-            return -1;
+         }
+-        if (pmgr_ps_actual(raw) != PS_ACTIVE) {
+-            printf("warm quiesce: %s: power state %u is %#x (not active), CPU cannot run\n", path,
+-                   gates[i], raw);
+-            return 0;
++        if (readable < 0) {
++            printf("warm quiesce: %s: power state %u not readable, skipped\n", path, gates[held]);
++            ret = -1;
++            break;
++        }
++        printf("warm quiesce: %s: power state %u is %#x, holding it active\n", path, gates[held],
++               before);
++        int state = pmgr_ps_hold_active(gates[held], &saved[held]);
++        if (state == 0) {
++            printf("warm quiesce: %s: power state %u is off, CPU cannot run\n", path,
++                   gates[held]);
++            break;
++        }
++        if (state < 0) {
++            printf("warm quiesce: %s: power state %u did not become active, block not touched\n",
++                   path, gates[held]);
++            ret = -1;
++            break;
+         }
+     }
+ 
+-    u32 control = read32(base + SIO_CPU_CONTROL);
+-    if (!(control & SIO_CPU_RUN)) {
+-        printf("warm quiesce: %s: CPU control %#x, not running\n", path, control);
+-        return 0;
++    if (held == ngates) {
++        printf("warm quiesce: %s: reading CPU control at %#lx\n", path, base + SIO_CPU_CONTROL);
++        u32 control = read32(base + SIO_CPU_CONTROL);
++        if (!(control & SIO_CPU_RUN)) {
++            printf("warm quiesce: %s: CPU control %#x, not running\n", path, control);
++        } else {
++            printf("warm quiesce: %s: CPU control %#x, running; clearing the run bit\n", path,
++                   control);
++            write32(base + SIO_CPU_CONTROL, control & ~SIO_CPU_RUN);
++            u32 now = read32(base + SIO_CPU_CONTROL);
++            printf("warm quiesce: %s: CPU control %#x -> %#x; firmware window off\n", path,
++                   control, now);
++            u32 remap = read32(base + SIO_REMAP_ENABLE);
++            write32(base + SIO_REMAP_ENABLE, 0);
++            printf("warm quiesce: %s: firmware window enable %#x -> %#x\n", path, remap,
++                   read32(base + SIO_REMAP_ENABLE));
++            ret = (now & SIO_CPU_RUN) ? -1 : 1;
++        }
+     }
+ 
+-    printf("warm quiesce: %s: CPU control %#x, running; stopping\n", path, control);
+-    write32(base + SIO_CPU_CONTROL, control & ~SIO_CPU_RUN);
+-    u32 now = read32(base + SIO_CPU_CONTROL);
+-    u32 remap = read32(base + SIO_REMAP_ENABLE);
+-    write32(base + SIO_REMAP_ENABLE, 0);
+-    printf("warm quiesce: %s: CPU control %#x -> %#x, firmware window enable %#x -> %#x\n", path,
+-           control, now, remap, read32(base + SIO_REMAP_ENABLE));
+-    return (now & SIO_CPU_RUN) ? -1 : 1;
++    while (held--) {
++        u32 now = 0;
++        pmgr_ps_release(gates[held], saved[held]);
++        pmgr_get_ps_raw(gates[held], &now);
++        printf("warm quiesce: %s: power state %u %#x -> %#x\n", path, gates[held], saved[held],
++               now);
++    }
++    return ret;
+ }
+ #endif
+ 
+-- 
+2.49.0
+

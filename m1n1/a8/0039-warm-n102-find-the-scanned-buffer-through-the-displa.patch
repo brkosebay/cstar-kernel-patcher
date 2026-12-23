@@ -1,0 +1,82 @@
+From 2f432f9757bb46363ce4dd2ca5e785e47bad6da8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Wed, 25 Nov 2026 10:36:04 +0100
+Subject: [PATCH 39/41] warm: n102: find the scanned buffer through the display
+ DART
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/fb.c    | 27 +++++++++++++++++++++++++++
+ src/fb.h    |  1 +
+ src/kboot.c |  4 +++-
+ 3 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/src/fb.c b/src/fb.c
+index 5db3b34..a9ed275 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -608,6 +608,33 @@ static int warm_fb_dart_lookup(u64 regs, u32 sid, u32 bus, u64 *pa)
+     return 0;
+ }
+ 
++/* N102: where the display DART sends a bus address of the pipe; one enabled stream must
++ * map it.  Reads only. */
++bool fb_warm_scanout_pa(u32 bus, u64 *pa)
++{
++    int path[8];
++    u64 darts[2] = {0};
++    u32 matches = 0;
++
++    if (adt_path_offset_trace(adt, "/arm-io/dart-disp0", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &darts[0], NULL) < 0 ||
++        adt_get_reg(adt, path, "reg", 1, &darts[1], NULL) < 0)
++        return false;
++    for (u32 window = 0; window < ARRAY_SIZE(darts); window++) {
++        u32 tcr = read32(darts[window] + WARM_DART_TCR);
++        for (u32 sid = 0; sid < 4; sid++) {
++            u64 found = 0;
++            if (!((tcr >> (8 * sid)) & BIT(7)) ||
++                warm_fb_dart_lookup(darts[window], sid, bus, &found))
++                continue;
++            printf("WARM fb: DART %u stream %u maps %#x to %#lx\n", window, sid, bus, found);
++            *pa = found;
++            matches++;
++        }
++    }
++    return matches >= 1;
++}
++
+ static int warm_fb_dart_leaf(u64 regs, u32 sid, u32 bus, u64 *l1e, u64 *l2e)
+ {
+     u32 ttbr = read32(regs + WARM_DART_TTBR(sid, bus >> 30));
+diff --git a/src/fb.h b/src/fb.h
+index 72b0801..996574c 100644
+--- a/src/fb.h
++++ b/src/fb.h
+@@ -46,6 +46,7 @@ static inline rgb_t int2rgb(u32 c)
+ 
+ void fb_init(bool clear);
+ bool fb_init_warm_live(void);
++bool fb_warm_scanout_pa(u32 bus, u64 *pa);
+ bool fb_warm_get_dart_reserve(u64 *base, size_t *size);
+ bool fb_warm_console_live(void);
+ bool fb_warm_prepare_linux_scanout(void);
+diff --git a/src/kboot.c b/src/kboot.c
+index 3f40586..7a9f535 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -211,7 +211,9 @@ static void n102_warm_video(void)
+         return;
+     }
+     u32 bus = read32(N102_ADP + N102_ADP_BASE), stride = read32(N102_ADP + N102_ADP_STRIDE);
+-    u64 pa = (vram & ~0xffffffffUL) | (bus & ~0x3fU);
++    u64 pa = 0;
++    if (!fb_warm_scanout_pa(bus & ~0x3fU, &pa))
++        printf("WARM fb: the display DART does not map %#x\n", bus);
+     printf("WARM fb: pipe base %#x stride %#x, /vram %#lx+%#lx\n", bus, stride, vram, vram_size);
+     if (pa < vram || pa + 640 * 4 * 1136 > vram + vram_size)
+         pa = vram;
+-- 
+2.49.0
+

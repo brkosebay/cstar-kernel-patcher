@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Berkay Kösebay <brkosebay@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:30:00 +0100
+Subject: [PATCH] power: supply: apple_tristar_charger: Resume an input left
+ suspended by iOS
+
+iOS sets the input-suspend bit (control bank byte 0, bit 1) whenever its
+target input current is below 75 mA, and the bit is still set when Linux
+is entered from a running iOS. iBoot leaves it clear, so the driver never
+touched it. With the bit set the charger takes no input current: on a
+J71t entered from iOS 16.7.10 the Mac had granted 2400 mA and the limit
+was programmed, yet the pack discharged at about 1.2 A. Clearing the bit
+by hand turned that into about 0.5 A of charge.
+
+The driver never programs less than 100 mA, so clear the bit at probe and
+log when it was set.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/power/supply/apple_tristar_charger.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/drivers/power/supply/apple_tristar_charger.c b/drivers/power/supply/apple_tristar_charger.c
+index c8e2cd6..fb4d82d 100644
+--- a/drivers/power/supply/apple_tristar_charger.c
++++ b/drivers/power/supply/apple_tristar_charger.c
+@@ -62,6 +62,8 @@
+ #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
+ #define TRISTAR_CHG_CONNECTED_NEW	BIT(1)
+ #define TRISTAR_CHG_STATUS		0x0a	/* status bank */
++#define TRISTAR_CHG_INPUT_CTRL		0x00	/* control bank */
++#define TRISTAR_CHG_INPUT_SUSPEND	BIT(1)
+ #define TRISTAR_CHG_INPUT_LIMIT		0x03	/* control bank */
+ #define TRISTAR_CHG_ADC_SELECT		0x00	/* ADC bank */
+ #define TRISTAR_CHG_ADC_RESULT		0x01
+@@ -1593,6 +1595,23 @@ static int tristar_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, ret, "failed to lower the input-current limit\n");
+ 	}
+ 
++	/*
++	 * iOS suspends the input whenever its target is below 75 mA and leaves
++	 * the bit set when Linux is entered from a running iOS. iBoot leaves it
++	 * clear. This driver never programs less than 100 mA, so the input must
++	 * not stay suspended: no current is taken while it is.
++	 */
++	ret = regmap_read(chg->regmap, chg->control_base + TRISTAR_CHG_INPUT_CTRL, &code);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read the input control\n");
++	if (code & TRISTAR_CHG_INPUT_SUSPEND) {
++		dev_info(dev, "Input was suspended at probe (control 0x%02x); resuming it\n", code);
++		ret = regmap_update_bits(chg->regmap, chg->control_base + TRISTAR_CHG_INPUT_CTRL,
++					 TRISTAR_CHG_INPUT_SUSPEND, 0);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to resume the input\n");
++	}
++
+ 	config.drv_data = chg;
+ 	config.fwnode = dev_fwnode(dev);
+ 	chg->psy = devm_power_supply_register(dev, &tristar_desc, &config);

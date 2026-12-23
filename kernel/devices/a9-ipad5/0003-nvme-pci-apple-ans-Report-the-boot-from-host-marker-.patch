@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 13:10:36 +0100
+Subject: [PATCH] nvme-pci: apple-ans: Report the boot-from-host marker with a
+ RDY timeout
+
+A controller that does not become ready after CC.EN either failed in
+its firmware or has no firmware running: after a reset the S3E can come
+up in its ROM and wait for the host to send one, which it signals with
+0xbfbfbfbf in the vendor register 0x1b18 (iOS:
+AppleNVMeController::IsBootFromHost). Print that register in the RDY
+timeout message so that the two cases can be told apart.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/nvme/host/pci-apple-ans.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/nvme/host/pci-apple-ans.c b/drivers/nvme/host/pci-apple-ans.c
+index 96da756..516e5fc 100644
+--- a/drivers/nvme/host/pci-apple-ans.c
++++ b/drivers/nvme/host/pci-apple-ans.c
+@@ -31,6 +31,8 @@
+ #define APPLE_ANS_REG_HMB_SIZE		0x1818
+ #define APPLE_ANS_REG_CORE_MASK		0x1824
+ #define APPLE_ANS_REG_LOG_SIZE		0x1828
++/* 0xbfbfbfbf: the controller has no firmware and waits for one from the host */
++#define APPLE_ANS_REG_BOOT_FROM_HOST	0x1b18
+ /*
+  * S3E configuration space: the LTR maximum latencies (Apple device tree
+  * "pci-max-latency") and the L1 PM substates control 1 ("pci-l1pm-control"
+@@ -365,8 +367,10 @@ static int nvme_pci_apple_ans_read_csts(struct nvme_dev *dev, u32 *csts)
+ 		   msecs_to_jiffies(ans->host->rdy_timeout_ms);
+ 	if (!!(*csts & NVME_CSTS_RDY) != !!(ans->cc & NVME_CC_ENABLE) &&
+ 	    time_after(jiffies, deadline)) {
+-		dev_err(dev->dev, "ANS RDY timeout (CC %#x, CSTS %#x)\n",
+-			ans->cc, *csts);
++		dev_err(dev->dev,
++			"ANS RDY timeout (CC %#x, CSTS %#x, boot-from-host %#x)\n",
++			ans->cc, *csts,
++			readl(dev->bar + APPLE_ANS_REG_BOOT_FROM_HOST));
+ 		return -ETIMEDOUT;
+ 	}
+ 

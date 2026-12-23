@@ -1,0 +1,122 @@
+From b4fbc9feca68be82707417650ca1081cea62171b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Mon, 23 Nov 2026 12:15:11 +0100
+Subject: [PATCH 25/41] warm: switch on the SPI0 power state for the AOP
+ handoff
+
+iOS halts with PMGR device 74 (SPI0) off, so the AOP normalization stopped at
+its first step and Linux got no handoff certificate.  Switch a domain that is
+off on for the normalization and put its register back afterwards.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/pmgr.c     | 29 +++++++++++++++++++++++++++++
+ src/pmgr.h     |  2 ++
+ src/warm_aop.c | 24 ++++++++++++++++++++++--
+ 3 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/pmgr.c b/src/pmgr.c
+index 18baa98..86af490 100644
+--- a/src/pmgr.c
++++ b/src/pmgr.c
+@@ -581,6 +581,35 @@ void pmgr_ps_release(u32 id, u32 saved)
+     if (addr && (saved & PMGR_AUTO_ENABLE))
+         mask32(addr, PMGR_AUTO_ENABLE | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED, PMGR_AUTO_ENABLE);
+ }
++
++/*
++ * Switch on a state the previous OS left off, for the time its block is used.
++ * iOS powers some idle buses fully off before it halts (J71t: SPI0), where a
++ * Linux-to-Linux restart leaves them on.  Returns 1 if active on return
++ * (*saved = the register before), <0 if it did not come up (register put back).
++ */
++int pmgr_ps_force_active(u32 id, u32 *saved)
++{
++    uintptr_t addr = pmgr_ps_addr(id);
++    if (!addr)
++        return -1;
++
++    *saved = read32(addr);
++    if (pmgr_set_mode(addr, PMGR_PS_ACTIVE) < 0) {
++        pmgr_ps_restore(id, *saved);
++        return -1;
++    }
++    return 1;
++}
++
++/* Put back the target and automatic gating that pmgr_ps_force_active() found. */
++void pmgr_ps_restore(u32 id, u32 saved)
++{
++    uintptr_t addr = pmgr_ps_addr(id);
++    if (addr)
++        mask32(addr, PMGR_AUTO_ENABLE | PMGR_WAS_CLKGATED | PMGR_WAS_PWRGATED | PMGR_PS_TARGET,
++               saved & (PMGR_AUTO_ENABLE | PMGR_PS_TARGET));
++}
+ #endif
+ 
+ u32 pmgr_get_feature(const char *name)
+diff --git a/src/pmgr.h b/src/pmgr.h
+index 610e982..83847c5 100644
+--- a/src/pmgr.h
++++ b/src/pmgr.h
+@@ -39,5 +39,7 @@ u8 pmgr_ps_actual(u32 raw);
+ /* 1: active, block usable (*saved = register before); 0: off; <0: failed */
+ int pmgr_ps_hold_active(u32 id, u32 *saved);
+ void pmgr_ps_release(u32 id, u32 saved);
++int pmgr_ps_force_active(u32 id, u32 *saved);
++void pmgr_ps_restore(u32 id, u32 saved);
+ 
+ #endif
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+index 1723fcd..b5083e2 100644
+--- a/src/warm_aop.c
++++ b/src/warm_aop.c
+@@ -308,14 +308,34 @@ static bool aop_release_state(u64 wrapper, u64 control)
+     return !(read32(wrapper + AOP_CPU_CONTROL) & AOP_CPU_RUN) && !read32(control);
+ }
+ 
++/* Bit i: domain i was off on arrival and was switched on here. */
++static u32 aop_domains_forced;
++
++static void aop_domain_release(size_t i, u32 saved)
++{
++    if (aop_domains_forced & BIT(i))
++        pmgr_ps_restore(aop_domains[i], saved);
++    else
++        pmgr_ps_release(aop_domains[i], saved);
++}
++
+ static int aop_domains_hold(u32 saved[ARRAY_SIZE(aop_domains)])
+ {
++    aop_domains_forced = 0;
+     for (size_t i = 0; i < ARRAY_SIZE(aop_domains); i++) {
+         int ret = pmgr_ps_hold_active(aop_domains[i], &saved[i]);
++        if (ret == 0) {
++            /* iOS halts with SPI0 (device 74) off; a Linux restart leaves it on. */
++            ret = pmgr_ps_force_active(aop_domains[i], &saved[i]);
++            printf("warm AOP: PMGR device %u was off (%#x), switched on: %d\n", aop_domains[i],
++                   saved[i], ret);
++            if (ret == 1)
++                aop_domains_forced |= BIT(i);
++        }
+         if (ret != 1) {
+             printf("warm AOP: PMGR device %u unavailable (%d)\n", aop_domains[i], ret);
+             while (i--)
+-                pmgr_ps_release(aop_domains[i], saved[i]);
++                aop_domain_release(i, saved[i]);
+             return -1;
+         }
+     }
+@@ -325,7 +345,7 @@ static int aop_domains_hold(u32 saved[ARRAY_SIZE(aop_domains)])
+ static void aop_domains_release(const u32 saved[ARRAY_SIZE(aop_domains)])
+ {
+     for (size_t i = ARRAY_SIZE(aop_domains); i-- > 0;)
+-        pmgr_ps_release(aop_domains[i], saved[i]);
++        aop_domain_release(i, saved[i]);
+ }
+ 
+ int warm_aop_normalize(void)
+-- 
+2.49.0
+

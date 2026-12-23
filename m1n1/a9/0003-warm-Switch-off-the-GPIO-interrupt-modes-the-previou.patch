@@ -1,0 +1,249 @@
+From b9be09efaec4ccbaa233f9a6f82e43f22c911fbc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Thu, 19 Nov 2026 15:54:54 +0100
+Subject: [PATCH 03/30] warm: Switch off the GPIO interrupt modes the previous
+ OS left armed
+
+A warm entry inherits the pins of iOS's interrupt consumers in an interrupt
+mode; iBoot leaves none armed.  The kernel has no handler for a pin until a
+driver requests it, so the first level interrupt that fires stops the CPU
+that takes it (seen on the iPad 5: the Lightning multiplexer's pin).
+
+warm_quiesce() runs a per-chip list of such steps from kboot_boot(), in
+place of the cold hardware init, and prints every register it changes.  Its
+first step sets the mode field of every pin found in an interrupt mode to
+"interrupt off", in /arm-io/gpio, aop-gpio and nub-gpio.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ Makefile           |   4 ++
+ src/kboot.c        |  11 ++--
+ src/warm_quiesce.c | 130 +++++++++++++++++++++++++++++++++++++++++++++
+ src/warm_quiesce.h |  32 +++++++++++
+ 4 files changed, 172 insertions(+), 5 deletions(-)
+ create mode 100644 src/warm_quiesce.c
+ create mode 100644 src/warm_quiesce.h
+
+diff --git a/Makefile b/Makefile
+index 426586a..6ac9122 100644
+--- a/Makefile
++++ b/Makefile
+@@ -205,6 +205,10 @@ FP_OBJECTS := \
+ 
+ MONITOR_OBJS := build/monitor_stub.o
+ 
++ifeq ($(WARM_ENTRY),1)
++OBJECTS += warm_quiesce.o
++endif
++
+ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
+ BUILD_FP_OBJS := $(patsubst %,build/%,$(FP_OBJECTS))
+ BUILD_RUST_LIB := $(patsubst %,build/%,$(RUST_LIB))
+diff --git a/src/kboot.c b/src/kboot.c
+index d258af5..cf9509f 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -31,6 +31,7 @@
+ #include "usb.h"
+ #include "utils.h"
+ #include "warm_debug.h"
++#include "warm_quiesce.h"
+ #include "xnuboot.h"
+ 
+ #include "libfdt/libfdt.h"
+@@ -3396,12 +3397,12 @@ int kboot_boot(void *kernel)
+     pcie_init();
+     dapf_init_all();
+ #else
+-    /* Linux-to-Linux testing established that retained A9 PMGR, APCIe/DART,
+-     * clock and coprocessor state must be adopted, not cold-initialized a
+-     * second time.  XNU's late shutdown has already quiesced its drivers;
+-     * Linux owns the next hardware bring-up.  USB is already the live proxy
+-     * transport and is torn down only at the final chainload boundary. */
++    /* The machine comes from a running iOS, not from iBoot: its PMGR, PCIe,
++     * DART, clock and coprocessor state is kept, not cold-initialised a second
++     * time.  USB is the live proxy link until the hand-off.  What iOS left
++     * differently from iBoot, and can be put back from here, is put back. */
+     printf("WARM: preserve hardware state; skip cold kboot init\n");
++    warm_quiesce();
+ #endif
+ 
+     if (chip_id == T8015 || chip_id == T8012) {
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+new file mode 100644
+index 0000000..c500c02
+--- /dev/null
++++ b/src/warm_quiesce.c
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "warm_quiesce.h"
++#include "adt.h"
++#include "soc.h"
++#include "types.h"
++#include "utils.h"
++
++/*
++ * GPIO interrupt modes.
++ *
++ * iOS leaves the pins of its own interrupt consumers armed (on the iPad 5:
++ * Touch ID, the audio codec, the Lightning multiplexer, the PMU, the
++ * buttons).  iBoot leaves none armed in a routed group.  The kernel has no
++ * handler for a pin until a driver requests it, so the first armed level
++ * interrupt that fires is never acknowledged and stops the CPU that takes it.
++ *
++ * Pin register, one per pin at 4 * pin: bits 3:1 select the mode.  2..6 are
++ * the interrupt modes, 7 is "interrupt off", the value the kernel's own
++ * driver writes to mask a pin.  Only that field is changed; the kernel arms
++ * again what it uses.
++ */
++#define GPIO_PIN_MODE        GENMASK(3, 1)
++#define GPIO_PIN_MODE_IRQ_LO 2
++#define GPIO_PIN_MODE_IRQ_HI 6
++#define GPIO_PIN_MODE_OFF    7
++#define GPIO_PIN_GROUP       GENMASK(18, 16)
++#define GPIO_PENDING(g, w)   (0x800 + 0x40 * (g) + 4 * (w))
++#define GPIO_GROUPS          7
++#define GPIO_MAX_PINS        512
++
++static int gpio_irqs_off_one(const char *path)
++{
++    int adt_path[8];
++    int node = adt_path_offset_trace(adt, path, adt_path);
++    if (node < 0)
++        return 0;
++
++    u64 base;
++    u32 npins;
++    if (adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0 ||
++        ADT_GETPROP(adt, node, "#gpio-pins", &npins) < 0 || !npins || npins > GPIO_MAX_PINS) {
++        printf("warm quiesce: %s: no register block or pin count, skipped\n", path);
++        return -1;
++    }
++
++    int changed = 0;
++    bool stuck = false;
++    for (u32 pin = 0; pin < npins; pin++) {
++        u32 cfg = read32(base + 4 * pin);
++        u32 mode = FIELD_GET(GPIO_PIN_MODE, cfg);
++        if (mode < GPIO_PIN_MODE_IRQ_LO || mode > GPIO_PIN_MODE_IRQ_HI)
++            continue;
++
++        u32 off = (cfg & ~GPIO_PIN_MODE) | FIELD_PREP(GPIO_PIN_MODE, GPIO_PIN_MODE_OFF);
++        write32(base + 4 * pin, off);
++        u32 now = read32(base + 4 * pin);
++        printf("warm quiesce: %s pin %u: %#010x mode %u group %lu -> %#010x%s\n", path, pin, cfg,
++               mode, FIELD_GET(GPIO_PIN_GROUP, cfg), now,
++               FIELD_GET(GPIO_PIN_MODE, now) == GPIO_PIN_MODE_OFF ? "" : " (NOT off)");
++        if (FIELD_GET(GPIO_PIN_MODE, now) != GPIO_PIN_MODE_OFF)
++            stuck = true;
++        else
++            changed++;
++    }
++
++    u32 pending = 0;
++    for (u32 group = 0; group < GPIO_GROUPS; group++)
++        for (u32 word = 0; word < (npins + 31) / 32; word++)
++            if (read32(base + GPIO_PENDING(group, word)))
++                pending++;
++    printf("warm quiesce: %s: %u pins, %d switched to interrupt off, pending words nonzero: %u\n",
++           path, npins, changed, pending);
++    return stuck ? -1 : changed;
++}
++
++static int gpio_irqs_off(void)
++{
++    static const char *const blocks[] = {"/arm-io/gpio", "/arm-io/aop-gpio", "/arm-io/nub-gpio"};
++    int changed = 0;
++    bool failed = false;
++
++    /* A block that fails does not keep the others armed. */
++    for (size_t i = 0; i < ARRAY_SIZE(blocks); i++) {
++        int ret = gpio_irqs_off_one(blocks[i]);
++        if (ret < 0)
++            failed = true;
++        else
++            changed += ret;
++    }
++    return failed ? -1 : changed;
++}
++
++/*
++ * Apple A9 (S8000/S8003), entered from iOS 16.
++ *
++ * Add a step here only with its evidence: the cold and the warm value of
++ * the state it touches, and a flight that shows the kernel needs it.
++ */
++static const struct warm_quiesce_step steps_s8000[] = {
++    {"GPIO interrupt modes off", gpio_irqs_off},
++};
++
++static const struct {
++    u32 chip_id;
++    const struct warm_quiesce_step *steps;
++    size_t count;
++} chips[] = {
++    {S8000, steps_s8000, ARRAY_SIZE(steps_s8000)},
++    {S8003, steps_s8000, ARRAY_SIZE(steps_s8000)},
++};
++
++void warm_quiesce(void)
++{
++    for (size_t i = 0; i < ARRAY_SIZE(chips); i++) {
++        if (chips[i].chip_id != chip_id)
++            continue;
++        for (size_t j = 0; j < chips[i].count; j++) {
++            int ret = chips[i].steps[j].run();
++            if (ret < 0)
++                printf("warm quiesce: %s: FAILED, left as the previous OS had it\n",
++                       chips[i].steps[j].name);
++            else
++                printf("warm quiesce: %s: %d changed\n", chips[i].steps[j].name, ret);
++        }
++        return;
++    }
++    printf("warm quiesce: no step list for chip %#x; hardware is as the previous OS left it\n",
++           chip_id);
++}
+diff --git a/src/warm_quiesce.h b/src/warm_quiesce.h
+new file mode 100644
+index 0000000..050d6c1
+--- /dev/null
++++ b/src/warm_quiesce.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef WARM_QUIESCE_H
++#define WARM_QUIESCE_H
++
++/*
++ * Warm entry: put back into its cold-boot state what the previous OS left
++ * differently and that can be normalised from here.
++ *
++ * A warm entry inherits the hardware from a running iOS instead of from
++ * iBoot.  The kernel's drivers are written for the iBoot state, so every
++ * difference is either undone here, before the kernel starts, or is a
++ * constraint the kernel has to know about.  Each chip has a list of steps;
++ * each step names the iOS state it undoes and the cold value it restores.
++ */
++
++/*
++ * One step.  run() returns how many things it changed, or a negative value
++ * if it could not do its work; it prints every change it makes.  A failed
++ * step is reported and the boot continues: the kernel then sees that part
++ * of the machine as iOS left it.
++ */
++struct warm_quiesce_step {
++    const char *name;
++    int (*run)(void);
++};
++
++/* Runs the steps of the running chip.  Called once, just before kboot_boot()
++ * hands the machine to the kernel, in place of the cold hardware init. */
++void warm_quiesce(void);
++
++#endif
+-- 
+2.49.0
+

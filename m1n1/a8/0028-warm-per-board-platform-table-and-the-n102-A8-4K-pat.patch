@@ -1,0 +1,1397 @@
+From 78ebd8bfca0193774f7b67e28c2a16762ad2cd1c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:08:06 +0100
+Subject: [PATCH 28/41] warm: per-board platform table and the n102 (A8, 4K)
+ path
+
+WARM_PLATFORM=j71t (default) builds the iPad 5 body as before.
+WARM_PLATFORM=n102 builds the iPod touch 6 body: 4K/38-bit regime,
+MAIR looked up as found, hand-off record from the loader, 4K keep
+bitmap and root-slot rule, T7000 quiesce list, storage coprocessor
+takeover.  Display adoption and the rest of the takeover are left as
+found.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ Makefile                   |   9 +++
+ src/ans1.c                 |  96 ++++++++++++++++++++++++
+ src/ans1.h                 |   3 +
+ src/cstar_loader.c         |  28 +++++++
+ src/cstar_plan.c           | 102 ++++++++++++++++++++++++-
+ src/cstar_plan.h           |  25 ++++++-
+ src/cstar_xnu_16g77_n102.h |  17 +++++
+ src/fb.c                   |   9 +++
+ src/kboot.c                |  20 ++---
+ src/main.c                 | 119 ++++++++++++++++++++++++++++--
+ src/memory.c               |  99 ++++++++++++++++++++++++-
+ src/memory.h               |   3 +
+ src/rtkit.c                |  60 +++++++++++++++
+ src/rtkit.h                |   3 +
+ src/utils.c                |   6 ++
+ src/warm_debug.h           |   4 +
+ src/warm_platform.h        | 126 +++++++++++++++++++++++++++++++
+ src/warm_quiesce.c         | 147 +++++++++++++++++++++++++++++++++++++
+ 18 files changed, 851 insertions(+), 25 deletions(-)
+ create mode 100644 src/cstar_xnu_16g77_n102.h
+ create mode 100644 src/warm_platform.h
+
+diff --git a/Makefile b/Makefile
+index bb9a4f4..577fa77 100644
+--- a/Makefile
++++ b/Makefile
+@@ -86,6 +86,15 @@ endif
+ ifeq ($(WARM_GFX_OFF),0)
+ BASE_CFLAGS += -DWARM_NO_GFX_OFF
+ endif
++# WARM_PLATFORM=<board>: the board this body is for (src/warm_platform.h).
++# Unset or j71t: the iPad 5 body.  n102: the iPod touch 6 (A8, 4K pages).
++ifeq ($(WARM_PLATFORM),n102)
++BASE_CFLAGS += -DWARM_PLATFORM_N102
++else ifneq ($(WARM_PLATFORM),)
++ifneq ($(WARM_PLATFORM),j71t)
++$(error unknown WARM_PLATFORM $(WARM_PLATFORM))
++endif
++endif
+ endif
+ 
+ CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
+diff --git a/src/ans1.c b/src/ans1.c
+index 9f771d2..7eb8c90 100644
+--- a/src/ans1.c
++++ b/src/ans1.c
+@@ -424,6 +424,102 @@ out_free_cmd:
+     return false;
+ }
+ 
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++#include "warm_platform.h"
++
++/*
++ * The storage coprocessor as a running iOS 12 leaves it.
++ *
++ * Read in the 16G77 kernelcache (linux-a9 docs/gpu/a8/ans1-write-path-20261121.md
++ * section 4): the node is "no-shutdown", so iOS never puts this coprocessor
++ * to sleep or stops its CPU, not even on its own shutdown path.  A warm entry
++ * therefore finds the CPU running, the RTKit session open, iOS's command
++ * buffer registered (in iOS memory) and writes unlocked.  The kernel's driver
++ * and ans1_init() start from a stopped CPU and wait for the firmware's HELLO.
++ *
++ * What is done here is the end of a session as ans1_shutdown() does it and as
++ * iOS does it for coprocessors it does stop (RTBuddy: power-state request,
++ * wait for the acknowledgement, AppleA7IOPV1::_enableCPU(0)): quiesce and
++ * sleep requests, then the run bit, then the power state off as cold.
++ *
++ * Not done: FLUSH (0x13) and SHUTDOWNNOTIFY (0x14).  They need a command
++ * buffer, the registered one is iOS's, and whether the firmware takes a
++ * second registration in an open session is not known.  So the loader must
++ * have flushed before the jump and says so in the hand-off record; without
++ * that statement the coprocessor is left exactly as found and nothing starts
++ * the disk.  The firmware then sees an unclean stop and replays its log at
++ * the next start (same document).
++ *
++ * 1: put to sleep and stopped.  0: nothing inherited (CPU not running).
++ * Negative: left as found, or not stopped; the disk must not be started.
++ */
++#define ANS1_ADOPT_TIMEOUT 2000000
++
++int ans1_warm_takeover(void)
++{
++    static int done;
++    int path[8];
++    u64 base;
++
++    if (ans1_initialized || done > 0)
++        return 0;
++    int node = adt_path_offset_trace(adt, "/arm-io/ans", path);
++    if (node < 0 || !adt_is_compatible(adt, node, "iop,s5l8960x") ||
++        adt_get_reg(adt, path, "reg", 0, &base, NULL) < 0) {
++        printf("ANS1 warm: no /arm-io/ans of the A7 coprocessor type\n");
++        return -1;
++    }
++    if (pmgr_adt_power_enable("/arm-io/ans") < 0) {
++        printf("ANS1 warm: power state did not become active; block not read\n");
++        return -1;
++    }
++
++    /* AKF V1: CPU control at +0x28, run bit 4 (akf.c, _enableCPU) */
++    u32 control = read32(base + 0x28);
++    printf("ANS1 warm: CPU control %#x\n", control);
++    if (!(control & BIT(4))) {
++        printf("ANS1 warm: CPU is not running, nothing inherited\n");
++        done = 1;
++        return 0;
++    }
++    if (!(warm_handoff_flags() & WARM_HANDOFF_STORAGE_SYNCED)) {
++        printf("ANS1 warm: the previous OS's session is open and the loader did not state that "
++               "storage is flushed; coprocessor left running, disk not started\n");
++        return -1;
++    }
++
++    akf_dev_t *akf = akf_init("/arm-io/ans");
++    if (!akf)
++        return -1;
++    rtkit_dev_t *rtk = rtkit_init_akf("ans1-adopted", akf, NULL, NULL, NULL, false, NULL, NULL);
++    if (!rtk) {
++        free(akf);
++        return -1;
++    }
++    int ret = rtkit_adopted_sleep(rtk, ANS1_ADOPT_TIMEOUT);
++    rtkit_free(rtk);
++    if (ret) {
++        printf("ANS1 warm: sleep request failed (%d); CPU left running, disk not started\n", ret);
++        free(akf);
++        return -1;
++    }
++
++    akf_cpu_stop(akf);
++    udelay(10000);
++    control = read32(base + 0x28);
++    free(akf);
++    if (control & BIT(4)) {
++        printf("ANS1 warm: run bit did not clear (%#x)\n", control);
++        return -1;
++    }
++    pmgr_adt_power_disable("/arm-io/ans");
++    printf("ANS1 warm: previous session put to sleep, CPU stopped (%#x), power state off\n",
++           control);
++    done = 1;
++    return 1;
++}
++#endif
++
+ void ans1_shutdown(void)
+ {
+     if (!ans1_initialized)
+diff --git a/src/ans1.h b/src/ans1.h
+index f16250f..c9d3bb8 100644
+--- a/src/ans1.h
++++ b/src/ans1.h
+@@ -7,6 +7,9 @@
+ 
+ bool ans1_read_main_storage(u64 lba, void *buffer);
+ void ans1_shutdown(void);
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++int ans1_warm_takeover(void);
++#endif
+ bool ans1_init(void);
+ 
+ #endif
+diff --git a/src/cstar_loader.c b/src/cstar_loader.c
+index 0480248..f262137 100644
+--- a/src/cstar_loader.c
++++ b/src/cstar_loader.c
+@@ -22,6 +22,7 @@
+ #include "smp.h"
+ #include "string.h"
+ #include "utils.h"
++#include "warm_debug.h"
+ #include "xnuboot.h"
+ 
+ #include "libfdt/libfdt.h"
+@@ -101,10 +102,22 @@ static int check_entry(struct state *s)
+         !e->mem_size)
+         return fail("m1n1 boot_args window %#lx+%#lx disagrees with entry capture %#lx+%#lx\n",
+                     cur_boot_args.phys_base, cur_boot_args.mem_size, e->phys_base, e->mem_size);
++#ifdef WARM_PLATFORM_N102
++    /* This board has no region outside XNU's window that holds the body, so
++     * the loader may stage it inside; build_keep() then keeps the body, its
++     * stack and its heap out of the plan and out of the kernel's memory. */
++    u64 window_end = e->phys_base + e->mem_size;
++    if (base < window_end && base + 1 > e->phys_base)
++        printf("CSTAR-LDR m1n1 (%#lx, heap %#lx) is inside the DRAM window: kept\n", base,
++               cur_boot_args.top_of_kernel_data);
++    if (!(warm_handoff_flags() & WARM_HANDOFF_SECONDARIES_STOPPED) && !smp_is_alive(1))
++        return fail("the loader did not state that the second core has left the previous OS\n");
++#else
+     u64 window_end = e->phys_base + e->mem_size;
+     if (base < window_end || cur_boot_args.top_of_kernel_data < window_end)
+         return fail("m1n1 (%#lx, heap %#lx) is inside the DRAM window\n", base,
+                     cur_boot_args.top_of_kernel_data);
++#endif
+     printf("CSTAR-LDR entry TTBR1=%#lx TCR=%#lx SCTLR=%#lx VBAR=%#lx\n", e->ttbr1, e->tcr,
+            e->sctlr, e->vbar);
+     printf("CSTAR-LDR window %#lx+%#lx, m1n1 base %#lx\n", e->phys_base, e->mem_size, base);
+@@ -132,6 +145,18 @@ static int build_keep(struct state *s)
+                     s->xnu.image_hi);
+     if (cstar_confirm_boot_args(e->phys_base, e->mem_size, s->xnu.image_hi, s->xnu.root))
+         return -1;
++#ifdef WARM_PLATFORM_N102
++    /* The body, its stack and its heap, where they lie in the window. */
++    u64 own_lo = ALIGN_DOWN((u64)_base, CSTAR_PAGE);
++    u64 own_hi = ALIGN_UP(cur_boot_args.top_of_kernel_data + WARM_DEBUG_HEAP_SIZE, CSTAR_PAGE);
++    if (warm_handoff_valid()) {
++        own_lo = min(own_lo, ALIGN_DOWN(warm_handoff.canvas_base, CSTAR_PAGE));
++        own_hi = max(own_hi,
++                     ALIGN_UP(warm_handoff.canvas_base + warm_handoff.canvas_size, CSTAR_PAGE));
++    }
++    cstar_keep_add(&s->keep, own_lo, own_hi - own_lo);
++    printf("CSTAR-LDR keep: m1n1's own %#lx..%#lx\n", own_lo, own_hi);
++#endif
+     cstar_keep_stats(&s->keep, &s->keep_pages, &s->runs, &s->largest, &s->largest_at);
+     printf("CSTAR-LDR keep: %lu pages in %u runs; largest free run %#lx at %#lx\n", s->keep_pages,
+            s->runs, s->largest, s->largest_at);
+@@ -271,7 +296,10 @@ static int make_bootargs(char *out, const char *options, bool smp)
+         "apple_wdt.cold_restart=0",
+         "apple_pmgr.kexec_keep_on=1",
+         "apple_boot.deferred_async=1",
++#ifndef WARM_PLATFORM_N102
++        /* S8003 storage behind apcie; n102's is the ANS1 coprocessor */
+         "pcie_apple_h9p.ans_boot_mode=full-cycle",
++#endif
+         "linux_a9.entry=ios-warm",
+         "nokaslr",
+     };
+diff --git a/src/cstar_plan.c b/src/cstar_plan.c
+index ccf2b4e..d4c54de 100644
+--- a/src/cstar_plan.c
++++ b/src/cstar_plan.c
+@@ -6,11 +6,22 @@
+ #include "utils.h"
+ #endif
+ 
++#if defined(WARM_PLATFORM_N102)
++#include "cstar_xnu_16g77_n102.h"
++#else
+ #include "cstar_xnu_20h350.h"
++#endif
+ 
+ #define PAGE     CSTAR_PAGE
+ #define NSEGS    (sizeof(cstar_xnu_segs) / sizeof(cstar_xnu_segs[0]))
++#if defined(WARM_PLATFORM_N102)
++/* The root slots the 4K kernel maps into (its early mapper halts unless all
++ * 65 are empty): 1..2 linear map, 129..191 modules, image, vmalloc, vmemmap,
++ * fixmap.  Every other slot is the previous OS's if it is in use. */
++#define LINUX_SLOT(i) (((i) >= 1 && (i) <= 2) || ((i) >= 129 && (i) <= 191))
++#else
+ #define XNU_SLOT(i) ((i) == 0 || (i) == 4 || (i) == 7)
++#endif
+ 
+ #define fail(...)                                                                                  \
+     ({                                                                                             \
+@@ -74,6 +85,16 @@ static int keep_mark(struct cstar_keep *k, u64 pa, const char *what, const char
+     return 0;
+ }
+ 
++void cstar_keep_add(struct cstar_keep *k, u64 pa, u64 len)
++{
++    for (u64 at = pa & ~(PAGE - 1); at < pa + len; at += PAGE) {
++        if (!cstar_keep_inside(k, at, PAGE))
++            continue;
++        u64 index = (at - k->base) / PAGE;
++        k->bits[index >> 3] |= 1 << (index & 7);
++    }
++}
++
+ bool cstar_keep_test(const struct cstar_keep *k, u64 pa)
+ {
+     u64 index = (pa - k->base) / PAGE;
+@@ -124,9 +145,36 @@ void cstar_keep_stats(const struct cstar_keep *k, u64 *keep_pages, u32 *runs, u6
+ 
+ struct walk {
+     const struct cstar_keep *k;
+-    u64 slots[8];
++    u64 slots[CSTAR_ROOT_SLOTS];
+ };
+ 
++#if defined(WARM_PLATFORM_N102)
++/* 0 = mapped, 1 = not mapped, -1 = a table lies outside the window.
++ * 4K: root (level 1) 1 GiB per slot, level 2 2 MiB, level 3 4 KiB. */
++static int translate(const struct walk *w, u64 va, u64 *pa)
++{
++    if ((va >> 38) != 0x3ffffff)
++        return 1;
++    u64 l1 = w->slots[(va >> 30) & 0xff];
++    if ((l1 & 3) != 3)
++        return 1;
++    /* Every level-2 table under the root was marked, so it is in the window. */
++    u64 l2 = cstar_page(l1 & CSTAR_ADDR_MASK)[(va >> 21) & 0x1ff];
++    if ((l2 & 3) == 1) {
++        *pa = (l2 & 0x0000ffffffe00000ULL) | (va & 0x1fffff);
++        return 0;
++    }
++    if ((l2 & 3) != 3)
++        return 1;
++    if (!cstar_keep_inside(w->k, l2 & CSTAR_ADDR_MASK, PAGE))
++        return -1;
++    u64 l3 = cstar_page(l2 & CSTAR_ADDR_MASK)[(va >> 12) & 0x1ff];
++    if ((l3 & 3) != 3)
++        return 1;
++    *pa = (l3 & CSTAR_ADDR_MASK) | (va & (PAGE - 1));
++    return 0;
++}
++#else
+ /* 0 = mapped, 1 = not mapped, -1 = a table lies outside the window. */
+ static int translate(const struct walk *w, u64 va, u64 *pa)
+ {
+@@ -149,6 +197,7 @@ static int translate(const struct walk *w, u64 va, u64 *pa)
+     *pa = (l3 & CSTAR_ADDR_MASK) | (va & (PAGE - 1));
+     return 0;
+ }
++#endif
+ 
+ /* Does the anchor segment's first 32 bytes match at this slide? */
+ static bool anchor_matches(const struct walk *w, const struct cstar_seg *seg, u64 slide, u64 *where)
+@@ -183,7 +232,7 @@ static bool anchors_match(const struct walk *w, u64 slide)
+ static int find_slide(const struct walk *w, u64 *slide)
+ {
+     u32 found = 0;
+-    for (u64 s = 0; s < CSTAR_SLIDE_LIMIT; s += PAGE) {
++    for (u64 s = 0; s < CSTAR_SLIDE_LIMIT; s += CSTAR_SLIDE_STEP) {
+         if (!anchors_match(w, s))
+             continue;
+         if (!found++)
+@@ -202,6 +251,52 @@ int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct
+ {
+     struct walk w = {.k = k};
+ 
++#if defined(WARM_PLATFORM_N102)
++    /* The monitor compares all 64 bits of TCR_EL1 with XNU's kernel-mode
++     * value and the kernel never writes TCR: an entry taken with the
++     * EL0-entry variant (T1SZ 27) cannot start a kernel. */
++    if (tcr != 0x22a51a251aULL)
++        return fail("TCR_EL1 %#lx is not XNU's kernel-mode value 0x22a51a251a (38-bit/4K)\n",
++                    (unsigned long)tcr);
++    if (ttbr1 & 0xffe)
++        return fail("TTBR1_EL1 %#lx has bits 11:1 set\n", (unsigned long)ttbr1);
++
++    /* 1. Root page and every table page under every slot in use.  The 65
++     * slots the kernel maps into must be empty; a level-1 block anywhere is
++     * a violation for the monitor. */
++    u64 root = ttbr1 & CSTAR_ADDR_MASK;
++    if (keep_mark(k, root, "TTBR1 root", ""))
++        return -1;
++    memcpy(w.slots, cstar_page(root), sizeof(w.slots));
++    out->l2_tables = out->l3_tables = 0;
++    for (u32 index = 0; index < CSTAR_ROOT_SLOTS; index++) {
++        u64 desc = w.slots[index];
++        if (!(desc & 1)) {
++            if (desc && LINUX_SLOT(index))
++                return fail("root slot %u is not empty (%#lx); the kernel needs slots 1..2 and "
++                            "129..191\n", index, (unsigned long)desc);
++            continue;
++        }
++        printf("CSTAR-LDR root slot %u = %#018lx\n", index, (unsigned long)desc);
++        if (LINUX_SLOT(index))
++            return fail("root slot %u is in use (%#lx); the kernel needs slots 1..2 and "
++                        "129..191\n", index, (unsigned long)desc);
++        if ((desc & 3) != 3)
++            return fail("root slot %u is a level-1 block (%#lx)\n", index, (unsigned long)desc);
++        u64 l2 = desc & CSTAR_ADDR_MASK;
++        if (keep_mark(k, l2, "L2 table", ""))
++            return -1;
++        out->l2_tables++;
++        const u64 *table = cstar_page(l2);
++        for (u32 i = 0; i < 512; i++) {
++            if ((table[i] & 3) != 3)
++                continue;
++            if (keep_mark(k, table[i] & CSTAR_ADDR_MASK, "L3 table", ""))
++                return -1;
++            out->l3_tables++;
++        }
++    }
++#else
+     if (((tcr >> 16) & 0x3f) != 25 || ((tcr >> 30) & 3) != 1)
+         return fail("TCR_EL1 %#lx is not XNU's 39-bit/16K TTBR1 regime\n", (unsigned long)tcr);
+ 
+@@ -236,6 +331,7 @@ int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct
+             out->l3_tables++;
+         }
+     }
++#endif
+ 
+     if (slide == CSTAR_NO_SLIDE) {
+         if (find_slide(&w, &slide))
+@@ -243,7 +339,7 @@ int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct
+         printf("CSTAR-LDR XNU slide %#lx found from the anchors\n", (unsigned long)slide);
+     }
+     if (slide >= CSTAR_SLIDE_LIMIT || (slide & (PAGE - 1)))
+-        return fail("XNU slide %#lx is not a plausible 16K-aligned slide\n", (unsigned long)slide);
++        return fail("XNU slide %#lx is not a plausible page-aligned slide\n", (unsigned long)slide);
+ 
+     /* 2. Every page of every live segment, through the exact inherited root. */
+     u64 image_lo = ~0ULL, image_hi = 0;
+diff --git a/src/cstar_plan.h b/src/cstar_plan.h
+index 0ba62b0..6e8771f 100644
+--- a/src/cstar_plan.h
++++ b/src/cstar_plan.h
+@@ -29,9 +29,26 @@ typedef uint64_t u64;
+ #include <string.h>
+ #endif
+ 
++#if defined(WARM_PLATFORM_N102)
++/* 4K granule, 38-bit TTBR1: a level-1 root of 256 slots of 1 GiB */
++#define CSTAR_PAGE          0x1000ULL
++#define CSTAR_ADDR_MASK     0x0000fffffffff000ULL
++#define CSTAR_ROOT_SLOTS    256
++#define CSTAR_FDT_SLACK     (32 * CSTAR_PAGE)
++#else
++/* 16K granule, 39-bit TTBR1: a level-1 root of 8 slots of 64 GiB */
+ #define CSTAR_PAGE          0x4000ULL
+-#define CSTAR_SZ_2M         0x200000ULL
+ #define CSTAR_ADDR_MASK     0x0000ffffffffc000ULL
++#define CSTAR_ROOT_SLOTS    8
++#define CSTAR_FDT_SLACK     (8 * CSTAR_PAGE)
++#endif
++#define CSTAR_SZ_2M         0x200000ULL
++/* Step of the slide search: every slide XNU can have is a multiple of it */
++#if defined(WARM_PLATFORM_N102)
++#define CSTAR_SLIDE_STEP    0x4000ULL /* the kernelcache segments are 16K aligned */
++#else
++#define CSTAR_SLIDE_STEP    CSTAR_PAGE
++#endif
+ #define CSTAR_MAX_KEEP_RUNS 3900 /* the kernel reserves each run; its table holds 4096 */
+ #define CSTAR_SEARCH_BASE   0x810000000ULL
+ #define CSTAR_SLIDE_LIMIT   0x40000000ULL
+@@ -46,7 +63,7 @@ struct cstar_seg {
+     u32 anchor_crc; /* CRC-32 of those bytes */
+ };
+ 
+-/* Keep set of the DRAM window, one bit per 16K page, LSB first. */
++/* Keep set of the DRAM window, one bit per page (CSTAR_PAGE), LSB first. */
+ struct cstar_keep {
+     u64 base, size, pages, len;
+     u8 *bits; /* len bytes, zeroed by cstar_keep_init() */
+@@ -100,6 +117,8 @@ void cstar_read(u64 pa, void *dst, u64 len);
+ u64 cstar_keep_len(u64 size);
+ int cstar_keep_init(struct cstar_keep *k, u64 base, u64 size, u8 *bits);
+ bool cstar_keep_inside(const struct cstar_keep *k, u64 pa, u64 len);
++/* Adds every page of [pa, pa+len) that lies in the window to the keep set. */
++void cstar_keep_add(struct cstar_keep *k, u64 pa, u64 len);
+ bool cstar_keep_test(const struct cstar_keep *k, u64 pa);
+ bool cstar_keep_first(const struct cstar_keep *k, u64 start, u64 len, u64 *hit);
+ void cstar_keep_stats(const struct cstar_keep *k, u64 *keep_pages, u32 *runs, u64 *largest,
+@@ -111,7 +130,7 @@ int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi);
+ 
+ static inline u64 cstar_fdt_max(u64 dtb_len)
+ {
+-    return (dtb_len + 8 * CSTAR_PAGE + CSTAR_PAGE - 1) & ~(CSTAR_PAGE - 1);
++    return (dtb_len + CSTAR_FDT_SLACK + CSTAR_PAGE - 1) & ~(CSTAR_PAGE - 1);
+ }
+ 
+ int cstar_plan_build(struct cstar_plan *p, const struct cstar_keep *k, u64 search_base,
+diff --git a/src/cstar_xnu_16g77_n102.h b/src/cstar_xnu_16g77_n102.h
+new file mode 100644
+index 0000000..5cb0106
+--- /dev/null
++++ b/src/cstar_xnu_16g77_n102.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: MIT */
++/* Generated by linux-a9 scripts/kpp/gen-cstar-xnu-segments-a8.py from the
++ * iOS 12.4 (16G77) iPod7,1 kernelcache.  Addresses, sizes and checksums
++ * only.  Do not edit. */
++static const struct cstar_seg cstar_xnu_segs[] = {
++    {"__TEXT", 0xfffffff007004000ULL, 0x474000ULL, 1, 0, 0x00000000},
++    {"__DATA_CONST", 0xfffffff007478000ULL, 0x1d0000ULL, 1, 0, 0x00000000},
++    {"__TEXT_EXEC", 0xfffffff007648000ULL, 0x1240000ULL, 1, 1, 0x5268e881},
++    {"__TEXT_EXEC+0x400000", 0xfffffff007a48000ULL, 0x1000ULL, 1, 1, 0x7176d880},
++    {"__TEXT_EXEC+0x1000000", 0xfffffff008648000ULL, 0x1000ULL, 1, 1, 0xb574cc86},
++    {"__LAST", 0xfffffff008888000ULL, 0x4000ULL, 0, 0, 0x00000000},
++    {"__KLD", 0xfffffff00888c000ULL, 0x4000ULL, 0, 0, 0x00000000},
++    {"__DATA", 0xfffffff008890000ULL, 0x1a0000ULL, 0, 0, 0x00000000},
++    {"__BOOTDATA", 0xfffffff008a30000ULL, 0x18000ULL, 0, 0, 0x00000000},
++    {"__PRELINK_INFO", 0xfffffff008a48000ULL, 0xac000ULL, 0, 0, 0x00000000},
++    {"__LINKEDIT", 0xfffffff008af4000ULL, 0x16ba0ULL, 0, 0, 0x00000000},
++};
+diff --git a/src/fb.c b/src/fb.c
+index d3067b5..5db3b34 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -11,6 +11,7 @@
+ #include "types.h"
+ #include "utils.h"
+ #include "xnuboot.h"
++#include "warm_debug.h"
+ 
+ #define FB_DEPTH_MASK 0xff
+ 
+@@ -1172,6 +1173,14 @@ void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far)
+ 
+ bool fb_init_warm_live(void)
+ {
++#ifdef WARM_PLATFORM_N102
++    /* The adoption below is the S8003 display pipe behind the A9 DART.  The
++     * T7000 pipe sits behind the older S5L8960X DART and scans out a MIPI
++     * DSI panel; what iOS 12 leaves in it has not been read on a device.
++     * Not touched: no console on this board, the scanout stays iOS's. */
++    printf("WARM: n102 display adoption not implemented; pipe and DART left as found\n");
++    return false;
++#endif
+     if (!warm_fb_adopt_scanout())
+         return false;
+ 
+diff --git a/src/kboot.c b/src/kboot.c
+index b54e1bb..354c627 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -3380,7 +3380,7 @@ struct warm_cstar_entry warm_cstar_entry ALIGNED(64) = {.magic = WARM_CSTAR_MAGI
+ 
+ static bool cstar_keep_test(const u8 *bitmap, u64 base, u64 pa)
+ {
+-    u64 page = (pa - base) >> 14;
++    u64 page = (pa - base) >> WARM_PAGE_SHIFT;
+     return bitmap[page >> 3] & (1 << (page & 7));
+ }
+ 
+@@ -3395,8 +3395,8 @@ u64 kboot_cstar_k2_finalize(u64 dt_dst, u64 dt_max, u64 keep_pa, u64 keep_len)
+     const struct warm_cstar_entry *e = &warm_cstar_entry;
+     u64 base = e->phys_base;
+     u64 size = e->mem_size;
+-    u64 pages = (size + SZ_16K - 1) >> 14;
+-    u64 root = e->ttbr1 & 0x0000ffffffffc000ULL;
++    u64 pages = (size + WARM_PAGE_SIZE - 1) >> WARM_PAGE_SHIFT;
++    u64 root = e->ttbr1 & (0x0000ffffffffffffULL & ~WARM_PAGE_MASK);
+     u64 sctlr = e->sctlr | WARM_CSTAR_MCI;
+ 
+     printf("CSTAR K2: entry TTBR1=%#lx TCR=%#lx SCTLR=%#lx VBAR=%#lx\n", e->ttbr1, e->tcr,
+@@ -3414,28 +3414,28 @@ u64 kboot_cstar_k2_finalize(u64 dt_dst, u64 dt_max, u64 keep_pa, u64 keep_len)
+         return 5;
+     if (cur_boot_args.phys_base != base || cur_boot_args.mem_size > size)
+         return 18;
+-    if (!size || base + size < base || root < base || root > base + size - SZ_16K)
++    if (!size || base + size < base || root < base || root > base + size - WARM_PAGE_SIZE)
+         return 6;
+-    if (keep_len < (pages + 7) / 8 || keep_len > ALIGN_UP((pages + 7) / 8, SZ_16K) ||
+-        (keep_pa & (SZ_16K - 1)) || keep_pa < base || keep_pa > base + size ||
++    if (keep_len < (pages + 7) / 8 || keep_len > ALIGN_UP((pages + 7) / 8, WARM_PAGE_SIZE) ||
++        (keep_pa & WARM_PAGE_MASK) || keep_pa < base || keep_pa > base + size ||
+         keep_len > base + size - keep_pa)
+         return 7;
+-    if (!dt_max || (dt_dst & (SZ_16K - 1)) || (dt_max & (SZ_16K - 1)) || dt_dst < base ||
++    if (!dt_max || (dt_dst & WARM_PAGE_MASK) || (dt_max & WARM_PAGE_MASK) || dt_dst < base ||
+         dt_dst > base + size || dt_max > base + size - dt_dst)
+         return 8;
+ 
+     const u8 *bitmap = (const u8 *)keep_pa;
+     if (!cstar_keep_test(bitmap, base, root))
+         return 9;
+-    for (u64 pa = dt_dst; pa < dt_dst + dt_max; pa += SZ_16K)
++    for (u64 pa = dt_dst; pa < dt_dst + dt_max; pa += WARM_PAGE_SIZE)
+         if (cstar_keep_test(bitmap, base, pa))
+             return 10;
+-    for (u64 pa = keep_pa; pa < keep_pa + keep_len; pa += SZ_16K)
++    for (u64 pa = keep_pa; pa < keep_pa + keep_len; pa += WARM_PAGE_SIZE)
+         if (cstar_keep_test(bitmap, base, pa))
+             return 11;
+     if (dt_dst < keep_pa + keep_len && keep_pa < dt_dst + dt_max)
+         return 12;
+-    if ((u64)fdt_totalsize(dt) + SZ_16K > dt_max)
++    if ((u64)fdt_totalsize(dt) + WARM_PAGE_SIZE > dt_max)
+         return 13;
+ 
+     void *dst = (void *)dt_dst;
+diff --git a/src/main.c b/src/main.c
+index fbe16b1..93f46e2 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -74,6 +74,40 @@ __attribute__((noinline)) u64 warm_debug_get_sctlr(void)
+ }
+ 
+ volatile const u64 warm_debug_build_magic = 0x5741524d46523131ULL; /* WARMFR11 */
++#ifdef WARM_PLATFORM_N102
++/* Filled in by the loader in the staged copy; see warm_platform.h. */
++volatile struct warm_handoff warm_handoff = {.magic = WARM_HANDOFF_MAGIC};
++
++bool warm_handoff_valid(void)
++{
++    volatile struct warm_handoff *h = &warm_handoff;
++    const volatile u64 *q = (const volatile u64 *)h;
++    u64 sum = WARM_HANDOFF_SALT;
++
++    if (h->magic != WARM_HANDOFF_MAGIC || h->version != WARM_HANDOFF_VERSION ||
++        !h->canvas_base || !h->canvas_size || h->checksum_inverse != ~h->checksum)
++        return false;
++    for (size_t i = 0; i < offsetof(struct warm_handoff, checksum) / sizeof(u64); i++)
++        sum ^= q[i];
++    return sum == h->checksum;
++}
++
++u64 warm_handoff_trace_pa(void)
++{
++    return warm_handoff_valid() ? warm_handoff.trace_pa : 0;
++}
++
++u64 warm_handoff_restore_pa(void)
++{
++    return warm_handoff_valid() ? warm_handoff.restore_pa : 0;
++}
++
++u64 warm_handoff_flags(void)
++{
++    return warm_handoff_valid() ? warm_handoff.flags : 0;
++}
++#endif
++
+ volatile u32 warm_debug_last_stage;
+ volatile u32 warm_debug_stage_history[64];
+ volatile u32 warm_debug_stage_count;
+@@ -93,8 +127,16 @@ volatile struct {
+ 
+ static void warm_debug_trace_stage(u32 stage)
+ {
++#ifdef WARM_PLATFORM_N102
++    /* The trace page is where the loader says it is, or there is none. */
++    static struct warm_debug_trace no_trace;
++    u64 trace_pa = warm_handoff_trace_pa();
++    volatile struct warm_debug_trace *trace =
++        trace_pa ? (volatile struct warm_debug_trace *)trace_pa : &no_trace;
++#else
+     volatile struct warm_debug_trace *trace =
+         (volatile struct warm_debug_trace *)WARM_DEBUG_TRACE_PA;
++#endif
+ 
+     if (trace->magic != WARM_DEBUG_TRACE_MAGIC || trace->version != 2) {
+         trace->magic = 0;
+@@ -130,8 +172,16 @@ static void warm_debug_trace_stage(u32 stage)
+ 
+ __attribute__((noreturn)) void warm_debug_exception_restored(const struct warm_fault_context *ctx)
+ {
++#ifdef WARM_PLATFORM_N102
++    /* The trace page is where the loader says it is, or there is none. */
++    static struct warm_debug_trace no_trace;
++    u64 trace_pa = warm_handoff_trace_pa();
++    volatile struct warm_debug_trace *trace =
++        trace_pa ? (volatile struct warm_debug_trace *)trace_pa : &no_trace;
++#else
+     volatile struct warm_debug_trace *trace =
+         (volatile struct warm_debug_trace *)WARM_DEBUG_TRACE_PA;
++#endif
+ 
+     /* A second fault must never overwrite the first ESR/ELR/FAR.  A9 does
+      * not implement architectural PAN, so the warm vectors also replace
+@@ -167,8 +217,16 @@ __attribute__((noreturn)) void warm_debug_exception_restored(const struct warm_f
+ __attribute__((noreturn)) void warm_debug_exception_minimal(u64 esr, u64 elr, u64 far,
+                                                             u64 spsr, u64 mpidr)
+ {
++#ifdef WARM_PLATFORM_N102
++    /* The trace page is where the loader says it is, or there is none. */
++    static struct warm_debug_trace no_trace;
++    u64 trace_pa = warm_handoff_trace_pa();
++    volatile struct warm_debug_trace *trace =
++        trace_pa ? (volatile struct warm_debug_trace *)trace_pa : &no_trace;
++#else
+     volatile struct warm_debug_trace *trace =
+         (volatile struct warm_debug_trace *)WARM_DEBUG_TRACE_PA;
++#endif
+ 
+     if (warm_debug_fault_active)
+         while (1)
+@@ -219,11 +277,24 @@ void warm_debug_stage(u32 stage, u32 color, u32 rows)
+     if (fb_warm_console_live())
+         return;
+ 
++#ifdef WARM_PLATFORM_N102
++    /* Bands only where the loader says pixels are scanned out.  Nothing of
++     * the loader or of this body lives in that region on this board. */
++    if (!warm_handoff_valid() || !warm_handoff.fb_base || !warm_handoff.fb_bank_size ||
++        !warm_handoff.fb_banks || warm_handoff.fb_banks > 3)
++        return;
++    u64 base = warm_handoff.fb_base;
++    u64 stride = (u64)cur_boot_args.video.stride;
++    u32 width = cur_boot_args.video.width;
++    if (!stride || !width || stride * 64 > warm_handoff.fb_bank_size)
++        return;
++#else
+     u64 base = (u64)cur_boot_args.video.base;
+     u64 stride = (u64)cur_boot_args.video.stride;
+     u32 width = cur_boot_args.video.width;
+     if (!base || !stride || !width)
+         return;
++#endif
+ 
+     rows = min(rows, 64u);
+     u32 words_per_row = stride / sizeof(u32);
+@@ -235,9 +306,15 @@ void warm_debug_stage(u32 stage, u32 color, u32 rows)
+      * later stop-stage branch lands in color data instead of instructions.
+      * Paint the rest of all three banks so the active iOS scanout is covered;
+      * bootargs, ADT, m1n1, heap and trace all begin beyond this stripe. */
++#ifdef WARM_PLATFORM_N102
++    for (u32 bank = 0; bank < warm_handoff.fb_banks; bank++) {
++        volatile u32 *fb = (volatile u32 *)(base + bank * warm_handoff.fb_bank_size);
++        u32 preserve_words = 0;
++#else
+     for (u32 bank = 0; bank < 3; bank++) {
+         volatile u32 *fb = (volatile u32 *)(base + bank * WARM_DEBUG_FB_BANK_SIZE);
+         u32 preserve_words = bank == 2 ? 0x4000u / sizeof(u32) : 0;
++#endif
+         for (u32 y = 0; y < rows; y++) {
+             for (u32 x = 0; x < width; x++) {
+                 u32 index = y * words_per_row + x;
+@@ -573,7 +650,7 @@ static bool warm_restore_record_valid(const struct warm_restore_record *record)
+         return false;
+     u64 base = cur_boot_args.phys_base;
+     u64 size = cur_boot_args.mem_size;
+-    if (base != 0x800000000ULL || !size || base + size < base)
++    if (!WARM_PHYS_BASE_OK(base) || !size || base + size < base)
+         return false;
+     for (u32 i = 0; i < WARM_RESTORE_MAX_ENTRIES; i++) {
+         const struct warm_restore_entry *entry = &record->entries[i];
+@@ -587,7 +664,7 @@ static bool warm_restore_record_valid(const struct warm_restore_record *record)
+         if (!entry->length || entry->length > 64 || entry->reserved ||
+             entry->pa < base || entry->pa - base > size ||
+             entry->length > size - (entry->pa - base) ||
+-            (entry->pa & 0x3fff) + entry->length > 0x4000)
++            (entry->pa & WARM_PAGE_MASK) + entry->length > WARM_PAGE_SIZE)
+             return false;
+         for (u32 j = entry->length; j < sizeof(entry->original); j++)
+             if (entry->original[j])
+@@ -606,7 +683,15 @@ static bool warm_restore_record_valid(const struct warm_restore_record *record)
+ /* Restore and verify the loader's temporary XNU patches once MMU is active. */
+ static void warm_restore_loader_sites(void)
+ {
++#ifdef WARM_PLATFORM_N102
++    struct warm_restore_record *record = (void *)(uintptr_t)warm_handoff_restore_pa();
++    if (!record) {
++        printf("WARM restore: the loader named no restore record\n");
++        return;
++    }
++#else
+     struct warm_restore_record *record = (void *)(uintptr_t)WARM_RESTORE_RECORD_PA;
++#endif
+     if (!warm_restore_record_valid(record)) {
+         printf("WARM restore: missing or invalid record\n");
+         return;
+@@ -664,14 +749,20 @@ void m1n1_main(void)
+     warm_debug_stage(WARM_STAGE_MMU_BEGIN, WARM_COLOR_INDIGO, 64);
+     u64 inherited_tcr = mrs(TCR_EL1);
+     u64 inherited_mair = mrs(MAIR_EL1);
+-    if (!is_16k() || FIELD_GET(TCR_TG0, inherited_tcr) != TCR_TG0_16K ||
+-        FIELD_GET(TCR_T0SZ, inherited_tcr) != 25) {
++    if (!WARM_GRANULE_OK() || FIELD_GET(TCR_TG0, inherited_tcr) != WARM_TCR_TG0 ||
++        FIELD_GET(TCR_T0SZ, inherited_tcr) != WARM_TCR_T0SZ) {
+         printf("WARM: unsupported inherited TCR_EL1=%#lx\n", inherited_tcr);
+         warm_debug_stage(WARM_STAGE_ERR_MMU_TCR, WARM_COLOR_RED, 64);
+         while (1)
+             sysop("wfi");
+     }
+-    if (inherited_mair != 0x0c08044f00bb44ffULL) {
++#ifdef WARM_PLATFORM_N102
++    /* The body looks its attributes up in the MAIR it finds; it needs
++     * Normal write-back, Normal non-cacheable and one Device attribute. */
++    if (!mmu_warm_mair_usable(inherited_mair)) {
++#else
++    if (inherited_mair != WARM_MAIR_EXPECTED) {
++#endif
+         printf("WARM: unsupported inherited MAIR_EL1=%#lx\n", inherited_mair);
+         warm_debug_stage(WARM_STAGE_ERR_MMU_MAIR, WARM_COLOR_DARK_RED, 64);
+         while (1)
+@@ -679,10 +770,28 @@ void m1n1_main(void)
+     }
+     printf("WARM: inherited TCR_EL1=%#lx MAIR_EL1=%#lx\n", inherited_tcr,
+            inherited_mair);
++#ifdef WARM_PLATFORM_N102
++    if (inherited_mair != WARM_MAIR_EXPECTED)
++        printf("WARM: MAIR_EL1 is not the %#lx read in the 16G77 kernel\n", WARM_MAIR_EXPECTED);
++    if (inherited_tcr != WARM_TCR_KERNEL)
++        printf("WARM: TCR_EL1 is not XNU's kernel-mode value %#lx; no kernel can be started "
++               "from this entry\n", WARM_TCR_KERNEL);
++    if (chip_id != WARM_CHIP_ID) {
++        printf("WARM: this body is for " WARM_PLATFORM_NAME ", chip %#x is not its chip\n",
++               chip_id);
++        warm_debug_stage(WARM_STAGE_ERR_PLATFORM, WARM_COLOR_RED, 64);
++        while (1)
++            sysop("wfi");
++    }
++    printf("WARM: hand-off record %s\n", warm_handoff_valid() ? "valid" : "not filled in");
++    mcc_init();
++    mmu_init_warm(0, 0, 0, warm_handoff_trace_pa(), sizeof(struct warm_debug_trace));
++#else
+     mcc_init();
+     size_t marker_size = (size_t)cur_boot_args.video.stride * 64;
+     mmu_init_warm(cur_boot_args.video.base, WARM_DEBUG_FB_BANK_SIZE, marker_size,
+                   WARM_DEBUG_TRACE_PA, sizeof(struct warm_debug_trace));
++#endif
+     u64 warm_sctlr = warm_debug_get_sctlr();
+     printf("WARM: MMU ready, SCTLR_EL1=%#lx, CPU1=%s\n", warm_sctlr,
+            warm_smp_cpu1 ? "adopted" : "inactive");
+diff --git a/src/memory.c b/src/memory.c
+index 42d1338..9a58103 100644
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -12,6 +12,9 @@
+ #include "string.h"
+ #include "utils.h"
+ #include "xnuboot.h"
++#ifdef WARM_ENTRY
++#include "warm_platform.h"
++#endif
+ 
+ #define PAGE_SIZE       get_page_size()
+ #define CACHE_LINE_SIZE 64
+@@ -184,6 +187,48 @@ static volatile bool mmu_warm_va_sweep;
+ #define mmu_warm_kpp false
+ #endif
+ 
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++/*
++ * XNU's MAIR_EL1 is kept as found; each attribute is looked up in it.
++ * xnu-4903 has no reordering Device attributes (08, 0c): a Device type the
++ * MAIR lacks is mapped with the strictest one it has (00, nGnRnE), which is
++ * correct for every device access and only slower.
++ */
++static const u8 mmu_warm_attr[] = {
++    [MAIR_IDX_NORMAL] = 0xff,       [MAIR_IDX_NORMAL_NC] = 0x44,
++    [MAIR_IDX_DEVICE_nGnRnE] = 0x00, [MAIR_IDX_DEVICE_nGnRE] = 0x04,
++    [MAIR_IDX_DEVICE_nGRE] = 0x08,  [MAIR_IDX_DEVICE_GRE] = 0x0c,
++};
++
++static int mmu_warm_mair_find(u64 mair, u8 attr)
++{
++    for (int i = 0; i < 8; i++)
++        if (((mair >> (8 * i)) & 0xff) == attr)
++            return i;
++    return -1;
++}
++
++bool mmu_warm_mair_usable(u64 mair)
++{
++    return mmu_warm_mair_find(mair, 0xff) >= 0 && mmu_warm_mair_find(mair, 0x44) >= 0 &&
++           mmu_warm_mair_find(mair, 0x00) >= 0;
++}
++
++static u8 mmu_attr_index(u8 index)
++{
++    if (!mmu_warm_kpp)
++        return index;
++
++    assert(index < ARRAY_SIZE(mmu_warm_attr));
++    u64 mair = mrs(MAIR_EL1);
++    int found = mmu_warm_mair_find(mair, mmu_warm_attr[index]);
++    if (found < 0 && index >= MAIR_IDX_DEVICE_nGnRnE)
++        found = mmu_warm_mair_find(mair, 0x00);
++    if (found < 0)
++        panic("MMU: inherited MAIR_EL1 %#lx has no attribute %#x\n", mair, mmu_warm_attr[index]);
++    return found;
++}
++#else
+ static u8 mmu_attr_index(u8 index)
+ {
+     if (!mmu_warm_kpp)
+@@ -203,6 +248,7 @@ static u8 mmu_attr_index(u8 index)
+     assert(index < ARRAY_SIZE(xnu_index));
+     return xnu_index[index];
+ }
++#endif
+ 
+ static u64 *mmu_pt_get_l1(u64 from)
+ {
+@@ -341,7 +387,7 @@ int mmu_map(u64 from, u64 to, u64 size)
+ {
+     /* T0SZ=25 exposes exactly the low 39-bit TTBR0 address space.  Refuse
+      * an accidental high alias instead of wrapping its L1 index. */
+-    if (mmu_warm_kpp && (from >= BIT(39) || size > BIT(39) - from))
++    if (mmu_warm_kpp && (from >= BIT(WARM_VA_BITS) || size > BIT(WARM_VA_BITS) - from))
+         return -1;
+     u64 chunk;
+     if (from & MASK(VADDR_L3_OFFSET_BITS) || size & MASK(VADDR_L3_OFFSET_BITS))
+@@ -622,10 +668,14 @@ static void mmu_configure_warm(void)
+     /* iOS 16 on this S8000 uses a 39-bit, 16 KiB TTBR0 regime.  Preserve
+      * TCR, MAIR and TTBR1 bit-for-bit: Watchtower owns the live kernel
+      * regime and m1n1 needs only low identity addresses. */
+-    if (!is_16k() || FIELD_GET(TCR_TG0, tcr) != TCR_TG0_16K ||
+-        FIELD_GET(TCR_T0SZ, tcr) != 25)
++    if (!WARM_GRANULE_OK() || FIELD_GET(TCR_TG0, tcr) != WARM_TCR_TG0 ||
++        FIELD_GET(TCR_T0SZ, tcr) != WARM_TCR_T0SZ)
+         panic("MMU: unsupported warm XNU TCR_EL1 %#lx\n", tcr);
+-    if (mair != 0x0c08044f00bb44ffULL)
++#ifdef WARM_PLATFORM_N102
++    if (!mmu_warm_mair_usable(mair))
++#else
++    if (mair != WARM_MAIR_EXPECTED)
++#endif
+         panic("MMU: unsupported warm XNU MAIR_EL1 %#lx\n", mair);
+ 
+     u64 ttbr0_new = (ttbr0_old & (TTBR_ASID | TTBR_CNP)) |
+@@ -885,6 +935,47 @@ void mmu_init_warm(u64 fb_base, u64 fb_bank_size, size_t fb_marker_size, u64 tra
+     mmu_init_pagetables_warm();
+     mmu_add_default_mappings();
+ 
++#ifdef WARM_PLATFORM_N102
++    /*
++     * This board has no fixed canvas.  The scanned-out pixels and the trace
++     * page are where the hand-off record says; the cache range is the region
++     * the loader staged the body into, or the body with its heap.
++     */
++    UNUSED(fb_base);
++    UNUSED(fb_bank_size);
++    UNUSED(fb_marker_size);
++    u64 nc_lo = 0, nc_hi = 0;
++    if (warm_handoff_valid() && warm_handoff.fb_base && warm_handoff.fb_bank_size &&
++        warm_handoff.fb_banks && warm_handoff.fb_banks <= 3) {
++        nc_lo = ALIGN_DOWN(warm_handoff.fb_base, PAGE_SIZE);
++        nc_hi = ALIGN_UP(warm_handoff.fb_base + warm_handoff.fb_banks * warm_handoff.fb_bank_size,
++                         PAGE_SIZE);
++        printf("MMU: warm display Normal-NC: %#lx..%#lx\n", nc_lo, nc_hi);
++        mmu_add_mapping(nc_lo, nc_lo, nc_hi - nc_lo, MAIR_IDX_NORMAL_NC, PERM_RW);
++    }
++    if (trace_base && trace_size) {
++        u64 start = ALIGN_DOWN(trace_base, PAGE_SIZE);
++        u64 end = ALIGN_UP(trace_base + trace_size, PAGE_SIZE);
++        printf("MMU: warm trace Normal-NC: %#lx..%#lx\n", start, end);
++        mmu_add_mapping(start, start, end - start, MAIR_IDX_NORMAL_NC, PERM_RW);
++    }
++    u64 body_lo = ALIGN_DOWN((u64)_base, CACHE_LINE_SIZE);
++    u64 body_hi = ALIGN_UP(cur_boot_args.top_of_kernel_data, PAGE_SIZE) + 0x400000;
++    if (warm_handoff_valid()) {
++        body_lo = ALIGN_UP(warm_handoff.canvas_base, CACHE_LINE_SIZE);
++        body_hi = warm_handoff.canvas_base + warm_handoff.canvas_size;
++        if ((u64)_base < warm_handoff.canvas_base || (u64)_base >= body_hi ||
++            cur_boot_args.top_of_kernel_data > body_hi)
++            panic("MMU: the body %#lx..%#lx is not inside the loader's canvas %#lx..%#lx\n",
++                  (u64)_base, cur_boot_args.top_of_kernel_data, warm_handoff.canvas_base, body_hi);
++    }
++    mmu_warm_cache_base = body_lo;
++    mmu_warm_cache_size = body_hi - body_lo;
++
++    mmu_enable(true);
++    return;
++#endif
++
+     if (fb_base && fb_bank_size && fb_marker_size) {
+         for (u32 bank = 0; bank < 3; bank++) {
+             /* Banks 0 and 1 are the live display buffers painted by the
+diff --git a/src/memory.h b/src/memory.h
+index 090323c..e5cd004 100644
+--- a/src/memory.h
++++ b/src/memory.h
+@@ -72,6 +72,9 @@ void dcsw_op_all(u64 op_type);
+ void mmu_init(void);
+ void mmu_init_warm(u64 fb_base, u64 fb_bank_size, size_t fb_marker_size, u64 trace_base,
+                    size_t trace_size);
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++bool mmu_warm_mair_usable(u64 mair);
++#endif
+ void mmu_init_secondary(int cpu);
+ void mmu_shutdown(void);
+ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perms);
+diff --git a/src/rtkit.c b/src/rtkit.c
+index 1e15405..49b7171 100644
+--- a/src/rtkit.c
++++ b/src/rtkit.c
+@@ -928,6 +928,66 @@ bool rtkit_sleep(rtkit_dev_t *rtk)
+     return 0;
+ }
+ 
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++/*
++ * Puts a coprocessor to sleep whose RTKit session another OS opened and left
++ * running: no HELLO, no endpoint map, only the two power-state requests that
++ * rtkit_sleep() sends at the end of a session of our own, each with a bounded
++ * wait for its acknowledgement.  Everything else that arrives (completions
++ * and logs meant for the previous OS) is counted and dropped: nothing is
++ * answered, no buffer is handed out.  The CPU is not stopped here.
++ * 0: asleep.  -1: a request could not be sent.  -2/-3: no acknowledgement of
++ * the AP / coprocessor power state within the time.
++ */
++static int rtkit_adopted_wait(rtkit_dev_t *rtk, bool ap, u8 target, u32 timeout_usec, u32 *dropped)
++{
++    u64 timeout = timeout_calculate(timeout_usec);
++    struct rtkit_message msg;
++
++    while (!timeout_expired(timeout)) {
++        if (!rtk->iop_ops->recv(rtk, &msg))
++            continue;
++        u32 type = FIELD_GET(MGMT_TYPE, msg.msg);
++        u8 state = FIELD_GET(MGMT_PWR_STATE, msg.msg);
++        if (msg.ep == RTKIT_EP_MGMT && type == MGMT_MSG_AP_PWR_STATE_ACK && ap) {
++            /* protocol 10 acknowledges the quiesce request with state 0 */
++            if (state == target || state == RTKIT_POWER_OFF)
++                return 0;
++        } else if (msg.ep == RTKIT_EP_MGMT && type == MGMT_MSG_IOP_PWR_STATE_ACK && !ap) {
++            if (state == target)
++                return 0;
++        }
++        (*dropped)++;
++        rtkit_printf("adopted: dropped ep 0x%02x msg %lx\n", msg.ep, msg.msg);
++    }
++    return -1;
++}
++
++int rtkit_adopted_sleep(rtkit_dev_t *rtk, u32 timeout_usec)
++{
++    struct rtkit_message msg;
++    u32 dropped = 0;
++
++    msg.ep = RTKIT_EP_MGMT;
++    msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
++              FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_QUIESCED);
++    if (!rtk->iop_ops->send(rtk, &msg))
++        return -1;
++    if (rtkit_adopted_wait(rtk, true, RTKIT_POWER_QUIESCED, timeout_usec, &dropped))
++        return -2;
++
++    msg.ep = RTKIT_EP_MGMT;
++    msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
++              FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_SLEEP);
++    if (!rtk->iop_ops->send(rtk, &msg))
++        return -1;
++    if (rtkit_adopted_wait(rtk, false, RTKIT_POWER_SLEEP, timeout_usec, &dropped))
++        return -3;
++    rtkit_printf("adopted: asleep, %u messages of the previous session dropped\n", dropped);
++    return 0;
++}
++#endif
++
+ u8 rtkit_protocol_version(rtkit_dev_t *rtk)
+ {
+     return rtk->protocol_ver;
+diff --git a/src/rtkit.h b/src/rtkit.h
+index c896152..0bee1e6 100644
+--- a/src/rtkit.h
++++ b/src/rtkit.h
+@@ -37,6 +37,9 @@ rtkit_dev_t *rtkit_init(const char *name, const struct rtkit_iop_ops *iop_ops, v
+                         bool (*init_app_handler)(rtkit_dev_t *rtk, struct rtkit_message *msg));
+ bool rtkit_quiesce(rtkit_dev_t *rtk);
+ bool rtkit_sleep(rtkit_dev_t *rtk);
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++int rtkit_adopted_sleep(rtkit_dev_t *rtk, u32 timeout_usec);
++#endif
+ void rtkit_free(rtkit_dev_t *rtk);
+ 
+ bool rtkit_start_ep(rtkit_dev_t *rtk, u8 ep);
+diff --git a/src/utils.c b/src/utils.c
+index 22c5b12..ec9df1a 100644
+--- a/src/utils.c
++++ b/src/utils.c
+@@ -319,6 +319,12 @@ bool main_storage_init(void)
+     }
+ 
+     if (adt_is_compatible(adt, ans_node, "iop,s5l8960x")) {
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++        /* The previous OS's session has to be closed first; if that cannot be
++         * done the disk is not started. */
++        if (ans1_warm_takeover() < 0)
++            return false;
++#endif
+         storage_type = STORAGE_TYPE_ANS1;
+         return ans1_init();
+     } else {
+diff --git a/src/warm_debug.h b/src/warm_debug.h
+index 08c02a4..552a577 100644
+--- a/src/warm_debug.h
++++ b/src/warm_debug.h
+@@ -4,6 +4,7 @@
+ 
+ #include "../config.h"
+ #include "types.h"
++#include "warm_platform.h"
+ 
+ #ifdef WARM_ENTRY
+ 
+@@ -73,6 +74,9 @@ enum warm_debug_stage {
+     WARM_STAGE_ERR_MMU_TCR = 0xf1,
+     WARM_STAGE_ERR_MMU_MAIR = 0xf2,
+     WARM_STAGE_ERR_AUTOBOOT = 0xf3,
++#ifdef WARM_PLATFORM_N102
++    WARM_STAGE_ERR_PLATFORM = 0xf4,
++#endif
+ };
+ 
+ enum warm_usb_debug_state {
+diff --git a/src/warm_platform.h b/src/warm_platform.h
+new file mode 100644
+index 0000000..ab4e4b2
+--- /dev/null
++++ b/src/warm_platform.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef WARM_PLATFORM_H
++#define WARM_PLATFORM_H
++
++/*
++ * Per-board values of the iOS-entered ("warm") body.
++ *
++ * One body is built per board: make WARM_ENTRY=1 WARM_PLATFORM=<board>.
++ * Everything in the warm path that depends on the SoC, the page size, the
++ * board's memory map or the iOS version it is entered from is named here and
++ * selected at build time, so that the j71t body stays the code that has
++ * flown: with WARM_PLATFORM unset or j71t every name below expands to the
++ * literal the j71t source had in that place.
++ *
++ *   j71t  iPad 5 (iPad6,12), Apple A9 S8003, 16K pages, iOS 16.7.10 (20H350)
++ *   n102  iPod touch 6 (iPod7,1), Apple A8 T7000, 4K pages, iOS 12.4 (16G77)
++ */
++
++#ifdef WARM_ENTRY
++
++#include "types.h"
++
++#if defined(WARM_PLATFORM_N102)
++
++#define WARM_PLATFORM_NAME "n102"
++#define WARM_CHIP_ID       0x7000 /* T7000 */
++
++/* XNU's translation regime at the entry: 4K granule, 38-bit TTBR0 and TTBR1.
++ * Kernel-mode TCR_EL1 of iOS 12.4 on this board, the value the resident
++ * monitor compares all 64 bits of (measured 2026-11-20; the EL0-entry
++ * variant 0x22a51b251a differs in T1SZ only). */
++#define WARM_PAGE_SHIFT    12
++#define WARM_GRANULE_OK()  (!is_16k())
++#define WARM_TCR_TG0       TCR_TG0_4K
++#define WARM_TCR_T0SZ      26
++#define WARM_TCR_TG1       TCR_TG1_4K
++#define WARM_TCR_T1SZ      26
++#define WARM_VA_BITS       38
++#define WARM_TCR_KERNEL    0x22a51a251aULL
++/* MAIR_EL1 that xnu-4903 (16G77) programs: attributes ff,44,bb,00,4f,04 in
++ * indices 0..5, indices 6 and 7 zero.  Informational; the body looks each
++ * attribute it needs up in the MAIR it finds (memory.c). */
++#define WARM_MAIR_EXPECTED 0x0000044f00bb44ffULL
++
++/* DRAM starts at 0x800000000; the first 8 MiB belong to the monitor, XNU's
++ * boot-args physBase is above them. */
++#define WARM_PHYS_BASE_OK(base) ((base) >= 0x800000000ULL && (base) < 0x840000000ULL)
++
++#else /* j71t */
++
++#define WARM_PLATFORM_NAME "j71t"
++#define WARM_CHIP_ID       0x8003 /* S8003 */
++
++/* iOS 16 on this S8003: 16K granule, 39-bit TTBR0 and TTBR1 */
++#define WARM_PAGE_SHIFT    14
++#define WARM_GRANULE_OK()  is_16k()
++#define WARM_TCR_TG0       TCR_TG0_16K
++#define WARM_TCR_T0SZ      25
++#define WARM_TCR_TG1       TCR_TG1_16K
++#define WARM_TCR_T1SZ      25
++#define WARM_VA_BITS       39
++#define WARM_MAIR_EXPECTED 0x0c08044f00bb44ffULL
++
++#define WARM_PHYS_BASE_OK(base) ((base) == 0x800000000ULL)
++
++#endif
++
++#define WARM_PAGE_SIZE (1ULL << WARM_PAGE_SHIFT)
++#define WARM_PAGE_MASK (WARM_PAGE_SIZE - 1)
++
++#if defined(WARM_PLATFORM_N102)
++/*
++ * Hand-off record, n102 only.
++ *
++ * On j71t the loader and this body share fixed physical addresses (the
++ * 12 MiB canvas in the third framebuffer bank, the trace page at its end,
++ * the restore record at canvas + 0x3200).  The iPod has no such region: its
++ * whole video memory is 9 MiB.  The loader therefore states where things
++ * are.  It finds this record in the staged copy of the body by its magic
++ * (symbol warm_handoff) and fills it in before the jump; a record it did not
++ * fill in reads as "nothing given" and the body then runs without a trace
++ * page, without stage bands and without a restore record.
++ *
++ * All addresses are physical.  checksum is the XOR of every u64 before it
++ * and WARM_HANDOFF_SALT; checksum_inverse its complement.
++ */
++#define WARM_HANDOFF_MAGIC   0x31444e484d524157ULL /* "WARMHND1" */
++#define WARM_HANDOFF_VERSION 1
++#define WARM_HANDOFF_SALT    0x4e31303248414e44ULL
++
++/* The loader flushed the file systems (F_FULLFSYNC) and no storage command
++ * of the previous OS is in flight or will be issued. */
++#define WARM_HANDOFF_STORAGE_SYNCED BIT(0)
++/* No other core executes the previous OS: every secondary is offline, or
++ * parked in the loader's pen (then the WARMSMP1 record names the mailbox). */
++#define WARM_HANDOFF_SECONDARIES_STOPPED BIT(1)
++
++struct warm_handoff {
++    u64 magic;
++    u64 version;
++    u64 flags;
++    u64 canvas_base;  /* region the body, its stack and its heap live in */
++    u64 canvas_size;
++    u64 trace_pa;     /* one page for struct warm_debug_trace; 0: none */
++    u64 restore_pa;   /* struct warm_restore_record; 0: none */
++    u64 fb_base;      /* scanned-out pixels the stage bands go to; 0: none */
++    u64 fb_bank_size; /* bytes per bank */
++    u64 fb_banks;     /* banks painted, at most 3 */
++    u64 checksum;
++    u64 checksum_inverse;
++};
++
++extern volatile struct warm_handoff warm_handoff;
++
++/* True if the loader filled the record in and it is intact. */
++bool warm_handoff_valid(void);
++/* Field of a valid record, 0 otherwise. */
++u64 warm_handoff_trace_pa(void);
++u64 warm_handoff_restore_pa(void);
++u64 warm_handoff_flags(void);
++#endif
++
++#endif /* WARM_ENTRY */
++
++#endif
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 59c5527..56f58eb 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -6,6 +6,10 @@
+ #include "soc.h"
+ #include "types.h"
+ #include "utils.h"
++#include "warm_platform.h"
++#ifdef WARM_PLATFORM_N102
++#include "ans1.h"
++#endif
+ 
+ /*
+  * GPIO interrupt modes.
+@@ -806,6 +810,146 @@ int warm_quiesce_pcie_clock(void)
+     return 1;
+ }
+ 
++#ifdef WARM_PLATFORM_N102
++/*
++ * Apple A8 (T7000), iPod touch 6, entered from iOS 12.4.
++ *
++ * The loader of this board redirects one thread; iOS's shutdown path does not
++ * run.  So nothing here is "parked": every driver's hardware is as it was in
++ * the running system.  A step is in the list only if the register it writes
++ * and the value it writes are known from the kernelcache or from the cold
++ * path of this tree.  What is not known is reported and left alone.
++ */
++
++/*
++ * SmartIO: an A7-type coprocessor ("iop,s5l8960x", iop-version 1) that iOS
++ * starts with firmware it loads into its own memory.  The kernel will hand
++ * that memory out again, so the CPU must not keep running.  Stop as iOS's
++ * AppleA7IOPV1::_enableCPU(0) does: clear bit 4 of the CPU control register
++ * at +0x28 (the same register akf.c uses for this coprocessor type).  The
++ * A9 step above is for the later type (control at +0x44) and is not used.
++ */
++#define IOP_V1_CPU_CONTROL 0x28
++#define IOP_V1_CPU_RUN     BIT(4)
++
++#ifndef WARM_NO_SIO_STOP
++static int sio_v1_cpu_stop(void)
++{
++    static const char path[] = "/arm-io/sio";
++    int adt_path[8];
++    int node = adt_path_offset_trace(adt, path, adt_path);
++    if (node < 0)
++        return 0;
++
++    u64 base;
++    u32 len = 0;
++    const u32 *gates = adt_getprop(adt, node, "clock-gates", &len);
++    size_t ngates = len / sizeof(u32);
++    if (!adt_is_compatible(adt, node, "iop,s5l8960x") ||
++        adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0 || !gates || !ngates ||
++        ngates > SIO_MAX_GATES) {
++        printf("warm quiesce: %s: not the A7 coprocessor type, or no clock gates; skipped\n",
++               path);
++        return -1;
++    }
++
++    u32 saved[SIO_MAX_GATES];
++    size_t held = 0;
++    int ret = 0;
++    for (; held < ngates; held++) {
++        u32 before = 0;
++        int readable = pmgr_get_ps_raw(gates[held], &before);
++        if (readable > 0) {
++            saved[held] = 0;
++            continue;
++        }
++        if (readable < 0) {
++            ret = -1;
++            break;
++        }
++        printf("warm quiesce: %s: power state %u is %#x, holding it active\n", path, gates[held],
++               before);
++        int state = pmgr_ps_hold_active(gates[held], &saved[held]);
++        if (state == 0) {
++            printf("warm quiesce: %s: power state %u is off, CPU cannot run\n", path,
++                   gates[held]);
++            break;
++        }
++        if (state < 0) {
++            ret = -1;
++            break;
++        }
++    }
++
++    if (held == ngates) {
++        printf("warm quiesce: %s: reading CPU control at %#lx\n", path,
++               base + IOP_V1_CPU_CONTROL);
++        u32 control = read32(base + IOP_V1_CPU_CONTROL);
++        if (!(control & IOP_V1_CPU_RUN)) {
++            printf("warm quiesce: %s: CPU control %#x, not running\n", path, control);
++        } else {
++            write32(base + IOP_V1_CPU_CONTROL, control & ~IOP_V1_CPU_RUN);
++            mdelay(10);
++            u32 now = read32(base + IOP_V1_CPU_CONTROL);
++            printf("warm quiesce: %s: CPU control %#x -> %#x\n", path, control, now);
++            ret = (now & IOP_V1_CPU_RUN) ? -1 : 1;
++        }
++    }
++
++    while (held--)
++        pmgr_ps_release(gates[held], saved[held]);
++    return ret;
++}
++#endif
++
++static int ans_stop(void)
++{
++    return ans1_warm_takeover();
++}
++
++/*
++ * Not determined without a device; read and printed, nothing written.  The
++ * kernel gets these blocks as iOS had them.
++ */
++static int t7000_report(void)
++{
++    static const char *const blocks[] = {"/arm-io/sgx", "/arm-io/disp0", "/arm-io/mipi-dsi",
++                                         "/arm-io/dart-disp0", "/arm-io/usb-complex",
++                                         "/arm-io/apcie", "/arm-io/isp", "/arm-io/aes"};
++
++    for (size_t i = 0; i < ARRAY_SIZE(blocks); i++) {
++        int node = adt_path_offset(adt, blocks[i]);
++        if (node < 0) {
++            printf("warm quiesce: report: %s: no such node\n", blocks[i]);
++            continue;
++        }
++        u32 len = 0;
++        const u32 *gates = adt_getprop(adt, node, "clock-gates", &len);
++        if (!gates)
++            gates = adt_getprop(adt, node, "power-gates", &len);
++        for (size_t j = 0; gates && j < len / sizeof(u32) && j < 4; j++) {
++            u32 raw = 0;
++            int ret = pmgr_get_ps_raw(gates[j], &raw);
++            printf("warm quiesce: report: %s power state %u: %s %#010x\n", blocks[i], gates[j],
++                   ret == 0 ? "is" : "not readable", raw);
++        }
++    }
++    printf("warm quiesce: NOT DONE on this board (state after iOS 12 not known): GPU power "
++           "state and its clock, display pipe and its DART, clock sources, voltage control, "
++           "CPU performance state, charger\n");
++    return 0;
++}
++
++static const struct warm_quiesce_step steps_t7000[] = {
++    {"GPIO interrupt modes off", gpio_irqs_off},
++#ifndef WARM_NO_SIO_STOP
++    {"SmartIO CPU stopped", sio_v1_cpu_stop},
++#endif
++    {"Storage coprocessor stopped", ans_stop},
++    {"Report of what is left as found", t7000_report},
++};
++#endif
++
+ /*
+  * Apple A9 (S8000/S8003), entered from iOS 16.
+  *
+@@ -834,6 +978,9 @@ static const struct {
+ } chips[] = {
+     {S8000, steps_s8000, ARRAY_SIZE(steps_s8000)},
+     {S8003, steps_s8000, ARRAY_SIZE(steps_s8000)},
++#ifdef WARM_PLATFORM_N102
++    {T7000, steps_t7000, ARRAY_SIZE(steps_t7000)},
++#endif
+ };
+ 
+ void warm_quiesce(void)
+-- 
+2.49.0
+

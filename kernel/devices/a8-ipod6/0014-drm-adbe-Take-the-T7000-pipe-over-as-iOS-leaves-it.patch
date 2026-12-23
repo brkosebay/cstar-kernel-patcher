@@ -1,0 +1,664 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 12:30:00 +0100
+Subject: [PATCH] drm/adbe: Take the T7000 pipe over as iOS leaves it
+
+On a warm entry from iOS 12 (iPod touch 6, through m1n1, which leaves the
+pipe and the display DART as it finds them) the driver refused and the
+panel stayed on simpledrm:
+
+  adoption state: spds=0x0 format=0x53e4001 valid=0x10001 layers=0x101
+  status=0x81 base=0x1000 stride=0xa00 frame=0x21d inten=0xe4b
+  pipe is not running as iBoot leaves it
+
+The format check refused first: iOS's format words always carry bit 20,
+iBoot's never (0x53e4001 against 0x52e4001). Behind it two more checks
+would have refused: the plane base is not the buffer's physical low half
+but an IOVA (0x1000 on that boot, 0x2c9000 on another) that stream 0 of
+dart-disp0 maps to one of iOS's /vram buffers (0x83eec6000), and the
+DART translates. iOS's interrupt mask (0xe4b) also enables VBI and the
+packet bits that the driver only wants while vblank is on.
+
+On the T7000, before the adoption checks, return such a pipe to the
+state iBoot leaves, the way m1n1 does it for the A9's warm display:
+- build private DART tables that map both iOS's IOVA range and the
+  buffer's identity address to the buffer, with iOS's own table and leaf
+  bits, and point every translating stream's TTBRs at them (translation
+  stays on; the swap does not change what the pipe reads, and nothing
+  references iOS's unreserved table pages afterwards);
+- move the plane to the identity address in one parameter packet, with
+  ADPCENAB.iomfb_pa (0x1038 bit 12) set as Apple sets it for a physical
+  base;
+- clear the translate bits, DART first, then the SMMU;
+- reprogram the interrupt mask to iBoot's (OutUnder only).
+The blend CRC of the unchanged picture (under console_lock) must stay
+the same after each step, and no pipe error may follow it; otherwise
+the steps are undone and the display left to simpledrm. The private
+tables are freed only once no stream translates. The cold path then runs
+unchanged from there: adoption, the DART probe's reset, the translated
+scanout self-check.
+
+The adoption check ignores bit 20 on the T7000 (iOS's format word is
+left as is), and a refusal now names the condition that failed. What
+iOS left that the code cannot know yet (DART remap/SMMU bypass words,
+stream TTBRs and entries, the VALID bits) is logged once.
+
+The A9 match data is unchanged, as is the cold path on the iPod.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/gpu/drm/adbe/adbe_drv.c | 540 +++++++++++++++++++++++++++++++-
+ 1 file changed, 532 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/adbe/adbe_drv.c b/drivers/gpu/drm/adbe/adbe_drv.c
+index 4897c8a..58eff4f 100644
+--- a/drivers/gpu/drm/adbe/adbe_drv.c
++++ b/drivers/gpu/drm/adbe/adbe_drv.c
+@@ -120,6 +120,12 @@
+ /* Pipe 0, layer 0. */
+ #define ADP_FORMAT		0x402c
+ #define ADP_FORMAT_FLAGS	(BIT(0) | BIT(21) | BIT(22) | GENMASK(27, 24))
++/* Always set by iOS's format words; iBoot leaves it clear. */
++#define ADP_FORMAT_IOS		BIT(20)
++/* ADPCENAB.iomfb_pa: Apple sets it when the plane base is a physical address. */
++#define ADP_VALID_PA		BIT(12)
++/* The interrupt mask iBoot leaves: OutUnder only. */
++#define ADP_INTEN_IBOOT		BIT(1)
+ #define ADP_BASE		0x4030
+ #define ADP_STRIDE		0x4038
+ #define ADP_LAYERS		0x4068
+@@ -168,6 +174,14 @@
+ #define DART_TTBR_ADDR		GENMASK(23, 0)
+ #define DART_PTE_VALID		BIT_ULL(0)
+ #define DART_PTE_ADDR		GENMASK_ULL(35, 12)
++/* Written only while taking a translating pipe over from iOS (T7000). */
++#define DART_COMMAND		0x00
++#define DART_COMMAND_INVALIDATE	BIT(1)
++#define DART_COMMAND_BUSY	BIT(3)
++#define DART_COMMAND_SID(sid)	BIT(8 + (sid))
++#define DART_TCR_MASK		0x80808080
++#define DART_REMAP		0x2c	/* SMMU: bypass; logged only */
++#define ADBE_IOS_MAX_TABLES	12
+ 
+ /*
+  * DisplayPort transmitter ("displayport,s8003", AppleANXDPTX), the "dp"
+@@ -254,6 +268,14 @@ struct adbe_hw {
+ 	u16 spds_version;
+ 	/* The panel link iBoot left running */
+ 	int connector_type;
++	/* Format bits iOS sets that the adoption check ignores */
++	u32 format_ios;
++	/*
++	 * The pipe may be found as iOS runs it (a warm entry from iOS): plane
++	 * base behind a display DART mapping iOS made. Take it over and return
++	 * it to the state iBoot leaves before adopting it.
++	 */
++	bool ios_handover;
+ };
+ 
+ /* A9 and A10: iOS's AppleH8ADBE0 panics unless ADP_SPDS reads 0x13. */
+@@ -273,6 +295,8 @@ static const struct adbe_hw adbe_hw_s8000 = {
+ static const struct adbe_hw adbe_hw_t7000 = {
+ 	.spds_version = 0,
+ 	.connector_type = DRM_MODE_CONNECTOR_DSI,
++	.format_ios = ADP_FORMAT_IOS,
++	.ios_handover = true,
+ };
+ 
+ struct adbe {
+@@ -1204,6 +1228,485 @@ static int adbe_check_dart_bypass(struct adbe *adbe, u32 bus, phys_addr_t pa)
+ 	return 0;
+ }
+ 
++/*
++ * Taking the pipe over from iOS (T7000 warm entry).
++ *
++ * iOS leaves the pipe scanning one of its /vram buffers through dart-disp0:
++ * the plane base is a small IOVA that a stream's tables, in pages iOS
++ * allocated and nobody reserved, map to the buffer. The rest of this driver
++ * (the DART probe's reset, the translated-scanout self-check, park, exit)
++ * starts from the state iBoot leaves: DART in bypass, plane base the low
++ * half of the buffer's physical address. Get there without the pipe ever
++ * fetching through a mapping that is not the buffer, as m1n1 does it for
++ * the A9's warm display:
++ *
++ *  1. Build private tables that map both iOS's IOVA range and the buffer's
++ *     identity address to the buffer, and point every translating stream's
++ *     TTBRs at them. Both mappings are valid in both table sets for the
++ *     scanned range, so the swap never changes what the pipe reads.
++ *  2. Move the plane to the identity address in one parameter packet, with
++ *     ADPCENAB.iomfb_pa set as Apple sets it for a physical base.
++ *  3. Clear the translate bits, DART first, then the SMMU.
++ *
++ * The blend CRC of the unchanged picture must stay the same after every
++ * step; otherwise the step is undone and the display left to simpledrm.
++ * The private tables are never freed while a stream may still walk them.
++ */
++struct adbe_ios_tables {
++	unsigned int n;
++	void *va[ADBE_IOS_MAX_TABLES];
++	dma_addr_t dma[ADBE_IOS_MAX_TABLES];
++	phys_addr_t pa[ADBE_IOS_MAX_TABLES];
++	int root[DART_TTBRS];		/* table holding each TTBR's root, or -1 */
++};
++
++static int adbe_ios_table_alloc(struct device *dev, struct adbe_ios_tables *t)
++{
++	struct sg_table sgt;
++	unsigned int i = t->n;
++	int ret;
++
++	if (i == ADBE_IOS_MAX_TABLES)
++		return -ENOSPC;
++	/* Zeroed, and seen by the (non-coherent) table walker as written. */
++	t->va[i] = dma_alloc_coherent(dev, SZ_4K, &t->dma[i], GFP_KERNEL);
++	if (!t->va[i])
++		return -ENOMEM;
++	ret = dma_get_sgtable(dev, &sgt, t->va[i], t->dma[i], SZ_4K);
++	if (!ret) {
++		t->pa[i] = sg_phys(sgt.sgl);
++		sg_free_table(&sgt);
++		if (!IS_ALIGNED(t->pa[i], SZ_4K) || t->pa[i] > DART_PTE_ADDR ||
++		    !adbe_pa_is_dram(t->pa[i]))
++			ret = -ERANGE;
++	}
++	if (ret) {
++		dma_free_coherent(dev, SZ_4K, t->va[i], t->dma[i]);
++		t->va[i] = NULL;
++		return ret;
++	}
++	t->n++;
++	return i;
++}
++
++static void adbe_ios_tables_free(struct device *dev, struct adbe_ios_tables *t)
++{
++	while (t->n--)
++		dma_free_coherent(dev, SZ_4K, t->va[t->n], t->dma[t->n]);
++	kfree(t);
++}
++
++/* Map [bus, bus + len) to [pa, pa + len) with iOS's table and leaf bits. */
++static int adbe_ios_map(struct device *dev, struct adbe_ios_tables *t, u32 bus,
++			phys_addr_t pa, size_t len, u64 table_bits, u64 leaf_bits)
++{
++	size_t off;
++	int ret, i;
++
++	for (off = 0; off < len; off += SZ_4K) {
++		u32 at = bus + off;
++		unsigned int idx = at >> 30;
++		u64 *root, *leaf, pte;
++
++		if (t->root[idx] < 0) {
++			ret = adbe_ios_table_alloc(dev, t);
++			if (ret < 0)
++				return ret;
++			t->root[idx] = ret;
++		}
++		root = t->va[t->root[idx]];
++		if (!(root[(at >> 21) & 0x1ff] & DART_PTE_VALID)) {
++			ret = adbe_ios_table_alloc(dev, t);
++			if (ret < 0)
++				return ret;
++			root[(at >> 21) & 0x1ff] = table_bits | t->pa[ret];
++		}
++		for (i = 0; i < t->n; i++)
++			if (t->pa[i] == (root[(at >> 21) & 0x1ff] & DART_PTE_ADDR))
++				break;
++		if (i == t->n)
++			return -EINVAL;
++		leaf = t->va[i];
++		pte = leaf_bits | ((pa + off) & DART_PTE_ADDR);
++		if ((leaf[(at >> 12) & 0x1ff] & DART_PTE_VALID) &&
++		    leaf[(at >> 12) & 0x1ff] != pte)
++			return -EEXIST;
++		leaf[(at >> 12) & 0x1ff] = pte;
++	}
++	return 0;
++}
++
++/* The table and leaf entries a stream uses for @bus; reads only. */
++static int adbe_dart_walk(void __iomem *dart, unsigned int sid, u32 bus,
++			  u64 *l1e, u64 *pte)
++{
++	u32 ttbr = readl(dart + DART_TTBR(sid, bus >> 30));
++	int ret;
++
++	if (!(ttbr & DART_TTBR_VALID))
++		return -ENOENT;
++	ret = adbe_dart_pte((phys_addr_t)FIELD_GET(DART_TTBR_ADDR, ttbr) << 12,
++			    (bus >> 21) & 0x1ff, l1e);
++	if (ret)
++		return ret;
++	if (!(*l1e & DART_PTE_VALID))
++		return -ENOENT;
++	ret = adbe_dart_pte(*l1e & DART_PTE_ADDR, (bus >> 12) & 0x1ff, pte);
++	if (ret)
++		return ret;
++	return *pte & DART_PTE_VALID ? 0 : -ENOENT;
++}
++
++/*
++ * Blend CRC of the picture on screen: skip the frame in flight, then two
++ * samples on successive frame boundaries, which must agree. No IRQ is
++ * requested yet.
++ */
++static int adbe_ios_crc(struct adbe *adbe, u32 *crc)
++{
++	u32 frame, previous, samples[2] = {};
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < 3; i++) {
++		previous = (u16)readl(adbe->regs + ADP_FRAME);
++		ret = readl_poll_timeout(adbe->regs + ADP_FRAME, frame,
++					 (u16)frame != previous, 1000,
++					 3 * ADBE_FRAME_MS * USEC_PER_MSEC);
++		if (ret)
++			return ret;
++		if (i)
++			samples[i - 1] = readl(adbe->regs + ADP_CRC);
++	}
++	*crc = samples[1];
++	return samples[0] == samples[1] && samples[1] ? 0 : -EAGAIN;
++}
++
++/* One parameter packet with the plane base and ADPCENAB; waits until applied. */
++static int adbe_ios_push(struct adbe *adbe, u32 base, u32 valid)
++{
++	u32 words[ADP_PKT_MAX_WORDS], status;
++	unsigned int count = 0;
++	unsigned long flags;
++	int ret;
++
++	count = adbe_pkt_add(words, count, ADP_BASE, base);
++	count = adbe_pkt_add(words, count, ADP_VALID, valid);
++	ret = adbe_fifo_wait_ready(adbe);
++	if (ret)
++		return ret;
++	spin_lock_irqsave(&adbe->drm.event_lock, flags);
++	status = readl(adbe->regs + ADP_STATUS) & ADP_ST_DONE;
++	if (status)
++		writel(status, adbe->regs + ADP_STATUS);
++	adbe_pkt_push(adbe, words, count);
++	spin_unlock_irqrestore(&adbe->drm.event_lock, flags);
++	ret = readl_poll_timeout(adbe->regs + ADP_STATUS, status,
++				 status & ADP_ST_APPLIED, 1000, ADBE_PARK_WAIT_US);
++	writel(ADP_ST_DONE, adbe->regs + ADP_STATUS);
++	if (ret)
++		return ret;
++	if (readl(adbe->regs + ADP_BASE) != base ||
++	    (readl(adbe->regs + ADP_VALID) & ADP_VALID_PA) != (valid & ADP_VALID_PA))
++		return -EIO;
++	return 0;
++}
++
++static int adbe_dart_invalidate(void __iomem *dart, u32 sids)
++{
++	u32 cmd;
++
++	writel(DART_COMMAND_INVALIDATE | (sids << 8), dart + DART_COMMAND);
++	return readl_poll_timeout_atomic(dart + DART_COMMAND, cmd,
++					 !(cmd & DART_COMMAND_BUSY), 1,
++					 USEC_PER_MSEC);
++}
++
++/*
++ * Returns 0 if the pipe now runs as iBoot leaves it (or already did, or
++ * does not look like iOS's), -ENODEV if iOS's state cannot be taken over;
++ * the display is then left as it was found, for simpledrm.
++ */
++static int adbe_take_from_ios(struct adbe *adbe)
++{
++	struct platform_device *pdev = to_platform_device(adbe->drm.dev);
++	static const char * const names[DART_WINDOWS] = { "dart0", "dart1" };
++	struct device *dev = adbe->drm.dev;
++	void __iomem *dart[DART_WINDOWS] = {};
++	struct adbe_ios_tables *t = NULL;
++	size_t len = ALIGN(adbe->fb_size, SZ_4K), off;
++	phys_addr_t pa = adbe->boot.start;
++	u32 base, stride, valid, inten, status, bus, identity, tcr, smmu_tcr;
++	u32 sids = 0, crcctl = 0, crc[4] = {}, new_base, d, s;
++	u16 frame;
++	u64 l1e = 0, leaf = 0;
++	bool locked = false, swapped = false, moved = false, bypass = false;
++	const char *why = NULL;
++	unsigned int win, sid, idx, i;
++	int ret = 0;
++
++	base = readl(adbe->regs + ADP_BASE);
++	bus = base & ~ADBE_ADDR_TAG;
++	identity = lower_32_bits(pa);
++	if (bus == identity)
++		return 0;
++
++	for (win = 0; win < DART_WINDOWS; win++) {
++		struct resource *res;
++
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, names[win]);
++		if (!res)
++			goto out;	/* the adoption checks report it */
++		if (res->flags & IORESOURCE_MEM_NONPOSTED)
++			dart[win] = ioremap_np(res->start, resource_size(res));
++		else
++			dart[win] = ioremap(res->start, resource_size(res));
++		if (!dart[win]) {
++			ret = -ENOMEM;
++			goto out;
++		}
++	}
++	tcr = readl(dart[0] + DART_TCR);
++	smmu_tcr = readl(dart[1] + DART_TCR);
++	if (!(tcr & DART_TCR_MASK))
++		goto out;		/* not iOS's: the adoption checks report it */
++
++	stride = readl(adbe->regs + ADP_STRIDE);
++	valid = readl(adbe->regs + ADP_VALID);
++	inten = readl(adbe->regs + ADP_INTEN);
++	status = readl(adbe->regs + ADP_STATUS);
++	frame = readl(adbe->regs + ADP_FRAME);
++	/* What iOS left, once: the cold-versus-warm difference is not all known. */
++	dev_info(dev,
++		 "iOS-left display state: base=%#x stride=%#x format=%#x valid=%#x layers=%#x inten=%#x status=%#x frame=%#x dart0c=%08x dart2c=%08x smmu0c=%08x smmu2c=%08x\n",
++		 base, stride, readl(adbe->regs + ADP_FORMAT), valid,
++		 readl(adbe->regs + ADP_LAYERS), inten, status, frame, tcr,
++		 readl(dart[0] + DART_REMAP), smmu_tcr, readl(dart[1] + DART_REMAP));
++	for (sid = 0; sid < DART_STREAMS; sid++) {
++		if (!((tcr >> (8 * sid)) & DART_TCR_TRANSLATE))
++			continue;
++		sids |= BIT(sid);
++		ret = adbe_dart_walk(dart[0], sid, bus, &l1e, &leaf);
++		dev_info(dev,
++			 "iOS display DART stream %u: ttbr %08x %08x %08x %08x, %#x -> l1e %llx leaf %llx (%d)\n",
++			 sid, readl(dart[0] + DART_TTBR(sid, 0)),
++			 readl(dart[0] + DART_TTBR(sid, 1)),
++			 readl(dart[0] + DART_TTBR(sid, 2)),
++			 readl(dart[0] + DART_TTBR(sid, 3)), bus, l1e, leaf, ret);
++	}
++
++	ret = -ENODEV;
++	if (!(valid & BIT(0)))
++		why = "pipe state not valid";
++	else if ((readl(adbe->regs + ADP_LAYERS) & 0xf) != 1)
++		why = "not one layer";
++	else if (status & ADP_ST_ERRORS)
++		why = "pipe error pending";
++	else if ((stride & ~ADBE_ADDR_TAG) != adbe->pitch)
++		why = "plane stride is not the boot framebuffer's";
++	else if ((tcr & DART_TCR_MASK) != (smmu_tcr & DART_TCR_MASK))
++		why = "DART and SMMU translate different streams";
++	else if ((u64)identity + len > ADBE_BUS_LIMIT || (u64)bus + len > ADBE_BUS_LIMIT ||
++		 (bus < identity + len && identity < bus + len))
++		why = "identity address overlaps iOS's mapping";
++	if (why)
++		goto refuse;
++	msleep(50);
++	if ((u16)readl(adbe->regs + ADP_FRAME) == frame) {
++		why = "frame counter is not advancing";
++		goto refuse;
++	}
++
++	/* Every translating stream must map iOS's whole range to the buffer. */
++	for (sid = 0; sid < DART_STREAMS; sid++) {
++		if (!(sids & BIT(sid)))
++			continue;
++		for (off = 0; off < len; off += SZ_4K) {
++			if (adbe_dart_maps_scanout(dart[0], sid, bus + off, pa + off) != 1) {
++				dev_err(dev, "iOS display DART stream %u does not map %#zx to %pa\n",
++					sid, bus + off, &pa);
++				why = "iOS's mapping is not the boot framebuffer";
++				goto refuse;
++			}
++		}
++	}
++	/* Table and leaf bits as iOS writes them (stream walked last above). */
++	for (sid = 0; !(sids & BIT(sid)); sid++)
++		;
++	if (adbe_dart_walk(dart[0], sid, bus, &l1e, &leaf)) {
++		why = "iOS's mapping cannot be read";
++		goto refuse;
++	}
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
++	if (ret) {
++		why = "no DMA mask for the tables";
++		goto refuse;
++	}
++	t = kzalloc(sizeof(*t), GFP_KERNEL);
++	if (!t) {
++		ret = -ENOMEM;
++		why = "no memory";
++		goto refuse;
++	}
++	for (idx = 0; idx < DART_TTBRS; idx++)
++		t->root[idx] = -1;
++	ret = adbe_ios_map(dev, t, bus, pa, len, l1e & ~DART_PTE_ADDR,
++			   leaf & ~DART_PTE_ADDR) ?:
++	      adbe_ios_map(dev, t, identity, pa, len, l1e & ~DART_PTE_ADDR,
++			   leaf & ~DART_PTE_ADDR);
++	if (ret) {
++		why = "cannot build private DART tables";
++		goto refuse;
++	}
++
++	console_lock();
++	locked = true;
++	/* Let a pending simpledrm damage flush land before the reference. */
++	msleep(100);
++	crcctl = readl(adbe->regs + ADP_CRC_CTL);
++	writel(ADP_CRC_CTL_EN, adbe->regs + ADP_CRC_CTL);
++	for (i = 0; i < 3; i++) {
++		ret = adbe_ios_crc(adbe, &crc[0]);
++		if (ret != -EAGAIN)
++			break;
++	}
++	if (ret) {
++		why = "no stable blend CRC of iOS's scanout";
++		goto undo;
++	}
++
++	/* 1: iOS's tables -> private tables, translation on throughout. */
++	wmb();	/* the tables are written before any TTBR points at them */
++	for (sid = 0; sid < DART_STREAMS; sid++) {
++		if (!(sids & BIT(sid)))
++			continue;
++		for (idx = 0; idx < DART_TTBRS; idx++) {
++			u32 old = readl(dart[0] + DART_TTBR(sid, idx));
++
++			if (t->root[idx] < 0)
++				continue;
++			writel(((old & DART_TTBR_VALID) ? old & ~DART_TTBR_ADDR : DART_TTBR_VALID) |
++			       FIELD_PREP(DART_TTBR_ADDR, t->pa[t->root[idx]] >> 12),
++			       dart[0] + DART_TTBR(sid, idx));
++		}
++	}
++	swapped = true;
++	ret = adbe_dart_invalidate(dart[0], sids);
++	if (ret) {
++		why = "DART invalidation did not complete";
++		goto undo;
++	}
++	for (sid = 0; sid < DART_STREAMS; sid++) {
++		if (!(sids & BIT(sid)))
++			continue;
++		if (adbe_dart_maps_scanout(dart[0], sid, bus, pa) != 1 ||
++		    adbe_dart_maps_scanout(dart[0], sid, bus + len - SZ_4K, pa + len - SZ_4K) != 1 ||
++		    adbe_dart_maps_scanout(dart[0], sid, identity, pa) != 1 ||
++		    adbe_dart_maps_scanout(dart[0], sid, identity + len - SZ_4K,
++					   pa + len - SZ_4K) != 1) {
++			ret = -EIO;
++			why = "private DART tables do not read back";
++			goto undo;
++		}
++	}
++	ret = adbe_ios_crc(adbe, &crc[1]);
++	if (!ret && crc[1] != crc[0])
++		ret = -EIO;
++	if (ret || (readl(adbe->regs + ADP_STATUS) & ADP_ST_ERRORS)) {
++		ret = ret ?: -EIO;
++		why = "scanout changed on the private tables";
++		goto undo;
++	}
++
++	/* 2: plane to the identity address, as a physical base. */
++	new_base = identity | (base & ADBE_ADDR_TAG);
++	moved = true;
++	ret = adbe_ios_push(adbe, new_base, valid | ADP_VALID_PA);
++	if (!ret) {
++		msleep(2 * ADBE_FRAME_MS);
++		ret = adbe_ios_crc(adbe, &crc[2]);
++		if (!ret && crc[2] != crc[0])
++			ret = -EIO;
++	}
++	if (ret || (readl(adbe->regs + ADP_STATUS) & ADP_ST_ERRORS)) {
++		ret = ret ?: -EIO;
++		why = "scanout changed on the identity address";
++		goto undo;
++	}
++
++	/* 3: translation off, DART then SMMU, as the driver's rollback does. */
++	d = readl(dart[0] + DART_TCR);
++	s = readl(dart[1] + DART_TCR);
++	bypass = true;
++	writel(d & ~DART_TCR_MASK, dart[0] + DART_TCR);
++	readl(dart[0] + DART_TCR);
++	writel(s & ~DART_TCR_MASK, dart[1] + DART_TCR);
++	readl(dart[1] + DART_TCR);
++	msleep(2 * ADBE_FRAME_MS);
++	/* An underrun of the frame that switched is expected; not afterwards. */
++	status = readl(adbe->regs + ADP_STATUS) & ADP_ST_ERRORS;
++	if (status)
++		writel(status, adbe->regs + ADP_STATUS);
++	ret = adbe_ios_crc(adbe, &crc[3]);
++	if (!ret && crc[3] != crc[0])
++		ret = -EIO;
++	if (ret || (readl(adbe->regs + ADP_STATUS) & ADP_ST_ERRORS) ||
++	    ((readl(dart[0] + DART_TCR) | readl(dart[1] + DART_TCR)) & DART_TCR_MASK) ||
++	    readl(adbe->regs + ADP_BASE) != new_base) {
++		ret = ret ?: -EIO;
++		why = "scanout changed in bypass";
++		goto undo;
++	}
++
++	writel(crcctl, adbe->regs + ADP_CRC_CTL);
++	console_unlock();
++	/* No stream translates any more: the private tables can go. */
++	for (sid = 0; sid < DART_STREAMS; sid++)
++		for (idx = 0; idx < DART_TTBRS; idx++)
++			if ((sids & BIT(sid)) && t->root[idx] >= 0)
++				writel(0, dart[0] + DART_TTBR(sid, idx));
++	adbe_ios_tables_free(dev, t);
++	/* The driver programs its own interrupt mask from iBoot's. */
++	writel(ADP_INTEN_IBOOT, adbe->regs + ADP_INTEN);
++	writel(ADP_ST_ERRORS | ADP_ST_DONE, adbe->regs + ADP_STATUS);
++	dev_info(dev,
++		 "display taken over from iOS: plane %#x -> %#x (%pa), display DART in bypass (%08x/%08x -> %08x/%08x), crc %08x, valid %#x -> %#x, inten %#x -> %#x\n",
++		 base, new_base, &pa, d, s, readl(dart[0] + DART_TCR),
++		 readl(dart[1] + DART_TCR), crc[0], valid,
++		 readl(adbe->regs + ADP_VALID), inten, readl(adbe->regs + ADP_INTEN));
++	ret = 0;
++	goto out;
++
++undo:
++	/* Reverse order. The private tables map both addresses: keep them. */
++	if (bypass) {
++		writel(d, dart[0] + DART_TCR);
++		readl(dart[0] + DART_TCR);
++		writel(s, dart[1] + DART_TCR);
++		readl(dart[1] + DART_TCR);
++	}
++	if (moved && adbe_ios_push(adbe, base, valid))
++		dev_err(dev, "iOS's plane %#x could not be restored (base %#x)\n",
++			base, readl(adbe->regs + ADP_BASE));
++	writel(crcctl, adbe->regs + ADP_CRC_CTL);
++refuse:
++	if (locked)
++		console_unlock();
++	dev_err(dev,
++		"cannot take the display over from iOS: %s (%d; crc %08x %08x %08x %08x); left to simpledrm%s\n",
++		why, ret, crc[0], crc[1], crc[2], crc[3],
++		swapped ? ", on private DART tables" : "");
++	if (t && !swapped)
++		adbe_ios_tables_free(dev, t);
++	ret = -ENODEV;
++out:
++	for (win = 0; win < DART_WINDOWS; win++)
++		if (dart[win])
++			iounmap(dart[win]);
++	return ret;
++}
++
+ #ifdef CONFIG_IOMMU_API
+ /* Non-requesting views. Only an owned, blocked rollback may force-clear
+  * residual translate bits, after the IOMMU driver has attempted the detach.
+@@ -1855,20 +2358,30 @@ static void adbe_dart_exit(struct adbe *adbe)
+ }
+ #endif
+ 
+-/* Check that the pipe runs as iBoot leaves it; reads only. */
++/*
++ * Check that the pipe runs as iBoot leaves it; reads only, except where a
++ * pipe left by iOS is first returned to that state (adbe_take_from_ios()).
++ */
+ static int adbe_adopt(struct adbe *adbe)
+ {
+ 	struct device *dev = adbe->drm.dev;
+ 	u32 base, stride, raw_format, format, spds = 0, valid, layers, status;
+ 	u32 inten;
+ 	u16 frame, frame_after;
++	const char *why = NULL;
+ 	int ret;
+ 
++	if (adbe->hw->ios_handover) {
++		ret = adbe_take_from_ios(adbe);
++		if (ret)
++			return ret;
++	}
++
+ 	/* Only read where iOS reads it: an absent register may not answer. */
+ 	if (adbe->hw->spds_version)
+ 		spds = readl(adbe->regs + ADP_SPDS);
+ 	raw_format = readl(adbe->regs + ADP_FORMAT);
+-	format = raw_format & ~ADP_FORMAT_FLAGS;
++	format = raw_format & ~(ADP_FORMAT_FLAGS | adbe->hw->format_ios);
+ 	valid = readl(adbe->regs + ADP_VALID);
+ 	layers = readl(adbe->regs + ADP_LAYERS);
+ 	status = readl(adbe->regs + ADP_STATUS);
+@@ -1876,18 +2389,29 @@ static int adbe_adopt(struct adbe *adbe)
+ 	stride = readl(adbe->regs + ADP_STRIDE);
+ 	frame = readl(adbe->regs + ADP_FRAME);
+ 	inten = readl(adbe->regs + ADP_INTEN);
+-	if ((adbe->hw->spds_version &&
+-	     (spds & 0xffff) != adbe->hw->spds_version) ||
+-	    (format != 0xc6000 && format != 0xe4000) ||
+-	    !(valid & BIT(0)) || (layers & 0xf) != 1 ||
+-	    (status & ADP_ST_ERRORS)) {
++	if (adbe->hw->spds_version &&
++	    (spds & 0xffff) != adbe->hw->spds_version)
++		why = "SPDS version";
++	else if (format != 0xc6000 && format != 0xe4000)
++		why = "plane format";
++	else if (!(valid & BIT(0)))
++		why = "pipe state not valid";
++	else if ((layers & 0xf) != 1)
++		why = "not one layer";
++	else if (status & ADP_ST_ERRORS)
++		why = "pipe error pending";
++	if (why) {
+ 		dev_err(dev,
+ 			"adoption state: spds=%#x format=%#x valid=%#x layers=%#x status=%#x base=%#x stride=%#x frame=%#x inten=%#x\n",
+ 			spds, raw_format, valid, layers, status, base, stride,
+ 			frame, inten);
+ 		return dev_err_probe(dev, -ENODEV,
+-				     "pipe is not running as iBoot leaves it\n");
++				     "pipe is not running as iBoot leaves it: %s\n",
++				     why);
+ 	}
++	if (adbe->hw->ios_handover)
++		dev_info(dev, "adopting pipe: format=%#x valid=%#x inten=%#x base=%#x stride=%#x\n",
++			 raw_format, valid, inten, base, stride);
+ 
+ 	msleep(50);
+ 	frame_after = readl(adbe->regs + ADP_FRAME);

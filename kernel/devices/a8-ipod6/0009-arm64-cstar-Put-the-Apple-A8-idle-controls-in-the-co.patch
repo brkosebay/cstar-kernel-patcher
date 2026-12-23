@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 12:00:00 +0100
+Subject: [PATCH] arm64: cstar: Put the Apple A8 idle controls in the cold-boot
+ state too
+
+The iPod touch 6 (T7000, Typhoon) froze at the first I2C wait of a C*
+boot: the first WFI never returned. cstar_cpu_idle_normalize() only
+programmed the Twister part numbers (4, 5), so on the A8 it returned
+early and the boot line read "CSTAR cpu0 idle: ACC_CFG 0->0 CYC_OVRD
+0->0" without having read either register.
+
+m1n1's init_cpu() treats Cyclone, Typhoon and Twister alike (features_a7:
+SLEEP_LEGACY, acc_cfg, apple_sysregs_unlocked): it clears ACC_CFG deep
+sleep, sets BP_SLEEP to 3, and sets CYC_OVRD FIQ and IRQ mode 0, WFI
+mode 2 (stay up) with WFI retention enabled. Those are the values this
+function already writes on the A9. Extend it to the two Typhoon part
+numbers (2, T7000; 3, T7001), so a warm entry on the A8 no longer
+depends on m1n1 programming them before the hand-off.
+
+The register and field macros now say APPLE_ instead of A9_, and the
+report says "not programmed" for a CPU the function skipped instead of
+printing zeroes as if they had been read. The A9 values and paths are
+unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/mm/cstar.c | 62 ++++++++++++++++++++++++++++---------------
+ 1 file changed, 41 insertions(+), 21 deletions(-)
+
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index 10a8286..dee404a 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -468,22 +468,33 @@ void cstar_secondary_check(void)
+ }
+ 
+ /*
+- * Apple A9 (Twister) idle state.  A cold boot reaches Linux through m1n1's
+- * init_cpu(), which disables ACC deep sleep and puts CYC_OVRD in "WFI stays
+- * up, IRQ/FIQ wake unmasked".  A C* entry skips that, so Linux would inherit
+- * whatever the previous OS left and the first real idle could power the core
+- * down; a core that loses its state restarts in the monitor, not in Linux.
++ * Apple A8 (Typhoon) and A9 (Twister) idle state.  A cold boot reaches Linux
++ * through m1n1's init_cpu(), which on both (features_a7: SLEEP_LEGACY,
++ * acc_cfg, apple_sysregs_unlocked) disables ACC deep sleep, keeps branch
++ * prediction state over ACC sleep (BP_SLEEP 3) and puts CYC_OVRD in "WFI
++ * stays up, IRQ/FIQ wake unmasked, WFI retention on".  A C* entry skips
++ * that, so Linux would inherit whatever the previous OS left and the first
++ * real idle could power the core down; a core that loses its state restarts
++ * in the monitor, not in Linux (on the A8, the first WFI never returned).
+  * Program the cold-boot values on every CPU and report what was inherited.
+  */
+-#define A9_SYS_ACC_CFG		sys_reg(3, 5, 15, 4, 0)
+-#define A9_SYS_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
+-#define A9_ACC_CFG_BP_SLEEP	(3UL << 2)
+-#define A9_ACC_CFG_DEEP_SLEEP	BIT(24)
+-#define A9_CYC_OVRD_CLEAR	((3UL << 20) | (3UL << 22) | (3UL << 24) | BIT(0))
+-#define A9_CYC_OVRD_WFI_UP	(2UL << 24)
++#define APPLE_SYS_ACC_CFG		sys_reg(3, 5, 15, 4, 0)
++#define APPLE_SYS_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
++#define APPLE_ACC_CFG_BP_SLEEP		(3UL << 2)
++#define APPLE_ACC_CFG_DEEP_SLEEP	BIT(24)
++/* FIQ mode [21:20], IRQ mode [23:22], WFI mode [25:24], WFI retention off (0) */
++#define APPLE_CYC_OVRD_CLEAR		((3UL << 20) | (3UL << 22) | (3UL << 24) | BIT(0))
++#define APPLE_CYC_OVRD_WFI_UP		(2UL << 24)
++
++/* MIDR part numbers of the cores that m1n1 programs this way. */
++#define APPLE_PART_T7000_TYPHOON	2
++#define APPLE_PART_T7001_TYPHOON	3
++#define APPLE_PART_S8000_TWISTER	4
++#define APPLE_PART_S8001_3_TWISTER	5
+ 
+ static u64 cstar_idle_inherited[2][2];
+ static u64 cstar_idle_programmed[2][2];
++static bool cstar_idle_done[2];
+ 
+ void notrace cstar_cpu_idle_normalize(unsigned int cpu)
+ {
+@@ -491,23 +502,26 @@ void notrace cstar_cpu_idle_normalize(unsigned int cpu)
+ 	u32 part = MIDR_PARTNUM(midr);
+ 	u64 acc, cyc;
+ 
+-	if (MIDR_IMPLEMENTOR(midr) != ARM_CPU_IMP_APPLE || (part != 4 && part != 5))
++	if (MIDR_IMPLEMENTOR(midr) != ARM_CPU_IMP_APPLE ||
++	    (part != APPLE_PART_T7000_TYPHOON && part != APPLE_PART_T7001_TYPHOON &&
++	     part != APPLE_PART_S8000_TWISTER && part != APPLE_PART_S8001_3_TWISTER))
+ 		return;
+ 
+-	acc = read_sysreg_s(A9_SYS_ACC_CFG);
+-	cyc = read_sysreg_s(A9_SYS_CYC_OVRD);
++	acc = read_sysreg_s(APPLE_SYS_ACC_CFG);
++	cyc = read_sysreg_s(APPLE_SYS_CYC_OVRD);
+ 	if (cpu < 2) {
+ 		cstar_idle_inherited[cpu][0] = acc;
+ 		cstar_idle_inherited[cpu][1] = cyc;
+ 	}
+-	acc = (acc & ~A9_ACC_CFG_DEEP_SLEEP) | A9_ACC_CFG_BP_SLEEP;
+-	cyc = (cyc & ~A9_CYC_OVRD_CLEAR) | A9_CYC_OVRD_WFI_UP;
+-	write_sysreg_s(acc, A9_SYS_ACC_CFG);
+-	write_sysreg_s(cyc, A9_SYS_CYC_OVRD);
++	acc = (acc & ~APPLE_ACC_CFG_DEEP_SLEEP) | APPLE_ACC_CFG_BP_SLEEP;
++	cyc = (cyc & ~APPLE_CYC_OVRD_CLEAR) | APPLE_CYC_OVRD_WFI_UP;
++	write_sysreg_s(acc, APPLE_SYS_ACC_CFG);
++	write_sysreg_s(cyc, APPLE_SYS_CYC_OVRD);
+ 	isb();
+ 	if (cpu < 2) {
+-		cstar_idle_programmed[cpu][0] = read_sysreg_s(A9_SYS_ACC_CFG);
+-		cstar_idle_programmed[cpu][1] = read_sysreg_s(A9_SYS_CYC_OVRD);
++		cstar_idle_programmed[cpu][0] = read_sysreg_s(APPLE_SYS_ACC_CFG);
++		cstar_idle_programmed[cpu][1] = read_sysreg_s(APPLE_SYS_CYC_OVRD);
++		cstar_idle_done[cpu] = true;
+ 	}
+ }
+ 
+@@ -515,10 +529,16 @@ static int __init cstar_cpu_idle_report(void)
+ {
+ 	unsigned int cpu;
+ 
+-	for (cpu = 0; cpu < 2; cpu++)
++	for (cpu = 0; cpu < 2; cpu++) {
++		if (!cstar_idle_done[cpu]) {
++			pr_info("CSTAR cpu%u idle: not programmed (MIDR %08x)\n", cpu,
++				read_cpuid_id());
++			continue;
++		}
+ 		pr_info("CSTAR cpu%u idle: ACC_CFG %llx->%llx CYC_OVRD %llx->%llx\n", cpu,
+ 			cstar_idle_inherited[cpu][0], cstar_idle_programmed[cpu][0],
+ 			cstar_idle_inherited[cpu][1], cstar_idle_programmed[cpu][1]);
++	}
+ 	return 0;
+ }
+ late_initcall(cstar_cpu_idle_report);

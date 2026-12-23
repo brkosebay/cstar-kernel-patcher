@@ -1,0 +1,58 @@
+From 03f94d9517eaee0608fbc0d352da1bbfef4e577a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Wed, 25 Nov 2026 11:17:42 +0100
+Subject: [PATCH 41/41] warm: n102: storage report in .bss: keep the loader's
+ pinned data offsets
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/ans1.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/src/ans1.c b/src/ans1.c
+index abd0a42..bbd249c 100644
+--- a/src/ans1.c
++++ b/src/ans1.c
+@@ -482,10 +482,10 @@ out_free_cmd:
+  */
+ #define ANS1_MARKER_SCAN_MAX 0x200000
+ 
+-static u32 warm_report[ANS1_WARM_REPORT_CELLS] = {
+-    [0] = 1,          /* layout version */
+-    [1] = 0x80000000, /* return code; this value: the takeover did not run */
+-    /* [2] step reached: 1 node, 2 power on, 3 CPU found running, 4 sleep
++/* Zero-initialised on purpose (.bss): the iPod loader pins the offsets of warm_handoff
++ * and warm_smp_config in .data, so nothing may be added to .data before them.
++ * [0] layout version (1), [1] return code (0x80000000: the takeover did not run) */
++/* [2] step reached: 1 node, 2 power on, 3 CPU found running, 4 sleep
+      *     requests done, 5 CPU stopped, 6 power state off
+      * [3] return code of the sleep requests
+      * [4] CPU control (+0x28) as found, [5] after the stop
+@@ -496,10 +496,14 @@ static u32 warm_report[ANS1_WARM_REPORT_CELLS] = {
+      * [10] marker word after the stop (0xcafe4b0b: a start resumes), [11] 0
+      * [12] A2I mailbox control as found, [13] I2A
+      * [14] +0x80c as found, [15] hand-off flags (low word) */
+-};
++static u32 warm_report[ANS1_WARM_REPORT_CELLS];
+ 
+ void ans1_warm_report(u32 cells[ANS1_WARM_REPORT_CELLS])
+ {
++    if (!warm_report[0]) {
++        warm_report[0] = 1;
++        warm_report[1] = 0x80000000;
++    }
+     memcpy(cells, warm_report, sizeof(warm_report));
+ }
+ 
+@@ -647,6 +651,7 @@ int ans1_warm_takeover(void)
+ {
+     int ret = ans1_warm_takeover_run();
+ 
++    warm_report[0] = 1;
+     warm_report[1] = ret;
+     return ret;
+ }
+-- 
+2.49.0
+

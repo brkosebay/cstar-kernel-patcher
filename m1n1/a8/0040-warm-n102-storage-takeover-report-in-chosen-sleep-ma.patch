@@ -1,0 +1,426 @@
+From 2c24ef0a6a0328c24019f3138c64cb1020ba9af4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Wed, 25 Nov 2026 11:02:11 +0100
+Subject: [PATCH 40/41] warm: n102: storage takeover: report in /chosen, sleep
+ marker located
+
+The coprocessor firmware saves its CPU context on the sleep request and
+marks its data segment (0xcafe4b0b); the next CPU start then resumes the
+previous OS's session and never sends HELLO, so the kernel's driver times
+out ("Failed to wake ASP").
+
+Publish what the takeover found and did as /chosen apple,ans-warm-takeover
+(16 cells: return code, step, CPU control before/after, acknowledgements,
+dropped messages, marker offset and value, mailbox controls).  The marker
+is located through the firmware's own store and read, not changed: the
+driver clears it when it wants the cold start.
+
+The new code and the cold-boot ANS functions are marked cold to keep the
+body at its size.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/ans1.c  | 144 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ src/ans1.h  |   5 ++
+ src/kboot.c |  21 ++++++++
+ src/rtkit.c |  40 ++++++++++-----
+ src/rtkit.h |   2 +-
+ 5 files changed, 191 insertions(+), 21 deletions(-)
+
+diff --git a/src/ans1.c b/src/ans1.c
+index 7eb8c90..abd0a42 100644
+--- a/src/ans1.c
++++ b/src/ans1.c
+@@ -1,9 +1,12 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "adt.h"
+ #include "akf.h"
++#include "akf_fw.h"
+ #include "ans1.h"
+ #include "assert.h"
++#include "cpu_regs.h"
+ #include "malloc.h"
++#include "memory.h"
+ #include "pmgr.h"
+ #include "rtkit.h"
+ #include "string.h"
+@@ -220,7 +223,7 @@ static bool ans1_epmap_cb(rtkit_dev_t *rtk, u32 base, u32 bitmap)
+     return true;
+ }
+ 
+-static bool ans1_init_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
++__attribute__((cold)) static bool ans1_init_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
+ {
+     UNUSED(rtk);
+ 
+@@ -246,7 +249,7 @@ static bool ans1_init_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
+     return false;
+ }
+ 
+-static bool ans1_wait_for_tag(rtkit_dev_t *rtk, u8 expected_tag)
++__attribute__((cold)) static bool ans1_wait_for_tag(rtkit_dev_t *rtk, u8 expected_tag)
+ {
+     struct rtkit_message msg;
+     int ret;
+@@ -325,7 +328,7 @@ static bool ans1_exec_command(void)
+     return true;
+ }
+ 
+-bool ans1_read_main_storage(u64 lba, void *buffer)
++__attribute__((cold)) bool ans1_read_main_storage(u64 lba, void *buffer)
+ {
+     if (!ans1_initialized)
+         return false;
+@@ -351,7 +354,7 @@ bool ans1_read_main_storage(u64 lba, void *buffer)
+     return true;
+ }
+ 
+-bool ans1_init(void)
++__attribute__((cold)) bool ans1_init(void)
+ {
+     if (ans1_initialized) {
+         printf("ANS1: already initialized\n");
+@@ -455,7 +458,114 @@ out_free_cmd:
+  */
+ #define ANS1_ADOPT_TIMEOUT 2000000
+ 
+-int ans1_warm_takeover(void)
++/*
++ * Why a start after the sleep does not answer, and what is done about it.
++ *
++ * Read in the coprocessor firmware (RTKit_iOS-973.250.56 as embedded in the
++ * 16G77 iBoot of this board; image offsets of that build, never used here as
++ * constants): the sleep request makes the firmware save its CPU context
++ * (0x1400), store the resume entry and write 0xcafe4b0b to a word of its data
++ * segment.  At the next CPU start the reset code (0xe8) reads that word; with
++ * the value present it skips the page-table build and (0x1060) jumps to the
++ * resume entry, which restores the context and continues the old session: no
++ * HELLO, the previous OS's command buffer still registered.  With any other
++ * value it starts cold, which is what the kernel's driver waits for.
++ *
++ * The word is located through the firmware's own store
++ *     ldr rN, [pc, #lit]; movw rM, #0x4b0b; movt rM, #0xcafe; str rM, [rN]
++ * (exactly one match required) and its value after the stop is reported.
++ * It is not changed here yet: the kernel's driver of this build unlocks
++ * writes at every start, so as long as that is so a start after a warm entry
++ * stays what it was (a resume that the driver gives up on) unless the driver
++ * itself asks for the cold start.  Clearing the word is the driver's step
++ * (asp.c, "sleep marker") until a flight has shown the cold start to work.
++ */
++#define ANS1_MARKER_SCAN_MAX 0x200000
++
++static u32 warm_report[ANS1_WARM_REPORT_CELLS] = {
++    [0] = 1,          /* layout version */
++    [1] = 0x80000000, /* return code; this value: the takeover did not run */
++    /* [2] step reached: 1 node, 2 power on, 3 CPU found running, 4 sleep
++     *     requests done, 5 CPU stopped, 6 power state off
++     * [3] return code of the sleep requests
++     * [4] CPU control (+0x28) as found, [5] after the stop
++     * [6] AP power-state acknowledgement (low word), [7] coprocessor's
++     * [8] messages of the previous session dropped
++     * [9] offset of the sleep marker in the image (0: not found,
++     *     0xffffffff: memory not readable or more than one match)
++     * [10] marker word after the stop (0xcafe4b0b: a start resumes), [11] 0
++     * [12] A2I mailbox control as found, [13] I2A
++     * [14] +0x80c as found, [15] hand-off flags (low word) */
++};
++
++void ans1_warm_report(u32 cells[ANS1_WARM_REPORT_CELLS])
++{
++    memcpy(cells, warm_report, sizeof(warm_report));
++}
++
++static __attribute__((cold)) bool ans1_warm_mapped(u64 addr, u64 size, bool write)
++{
++    if (!(mrs(SCTLR_EL1) & SCTLR_M))
++        return true;
++    u64 save = mrs(PAR_EL1);
++    bool ok = true;
++    for (u64 a = ALIGN_DOWN(addr, 0x1000); ok && a < addr + size; a += 0x1000) {
++        if (write)
++            asm("at s1e1w, %0" : : "r"(a));
++        else
++            asm("at s1e1r, %0" : : "r"(a));
++        sysop("isb");
++        ok = !(mrs(PAR_EL1) & PAR_F);
++    }
++    msr(PAR_EL1, save);
++    return ok;
++}
++
++/* Offset of the marker word from the start of the image, see above */
++static __attribute__((cold)) u32 ans1_warm_find_marker(u64 phys, u64 iova, u64 size)
++{
++    u64 scan = min(size, (u64)ANS1_MARKER_SCAN_MAX);
++    const u32 *w = (const u32 *)phys;
++    u32 found = 0;
++
++    if (!ans1_warm_mapped(phys, scan, false))
++        return UINT32_MAX;
++    for (u64 i = 1; i + 2 < scan / 4; i++) {
++        if ((w[i] & 0xffff0fff) != 0xe3040b0b)
++            continue;
++        u32 rm = (w[i] >> 12) & 0xf, rn = (w[i - 1] >> 12) & 0xf;
++        if (w[i + 1] != (0xe34c0afe | (rm << 12)) || (w[i - 1] & 0xffff0000) != 0xe59f0000 ||
++            w[i + 2] != (0xe5800000 | (rn << 16) | (rm << 12)))
++            continue;
++        u64 lit = (i - 1) * 4 + 8 + (w[i - 1] & 0xfff);
++        if (lit + 4 > scan)
++            continue;
++        u64 off = w[lit / 4] - iova;
++        if (w[lit / 4] < iova || off + 4 > size || (off & 3) || found)
++            return UINT32_MAX;
++        found = off;
++    }
++    return found;
++}
++
++static __attribute__((cold)) void ans1_warm_read_marker(int node)
++{
++    u64 phys, iova, size;
++    int fw_node = adt_first_child_offset(adt, node);
++
++    if (fw_node < 0 || !akf_fw_get_region(fw_node, &phys, &iova, &size)) {
++        warm_report[9] = UINT32_MAX;
++        return;
++    }
++    u32 off = warm_report[9] = ans1_warm_find_marker(phys, iova, size);
++    if (!off || off == UINT32_MAX || !ans1_warm_mapped(phys + off, 4, false))
++        return;
++    u32 *marker = (u32 *)(phys + off);
++    dc_civac_range(marker, 4);
++    warm_report[10] = *marker;
++}
++
++static __attribute__((cold)) int ans1_warm_takeover_run(void)
+ {
+     static int done;
+     int path[8];
+@@ -469,19 +579,27 @@ int ans1_warm_takeover(void)
+         printf("ANS1 warm: no /arm-io/ans of the A7 coprocessor type\n");
+         return -1;
+     }
++    warm_report[2] = 1;
+     if (pmgr_adt_power_enable("/arm-io/ans") < 0) {
+         printf("ANS1 warm: power state did not become active; block not read\n");
+         return -1;
+     }
++    warm_report[2] = 2;
+ 
+     /* AKF V1: CPU control at +0x28, run bit 4 (akf.c, _enableCPU) */
+     u32 control = read32(base + 0x28);
++    warm_report[4] = warm_report[5] = control;
++    warm_report[12] = read32(base + 0x1008);
++    warm_report[13] = read32(base + 0x1020);
++    warm_report[14] = read32(base + 0x80c);
++    warm_report[15] = warm_handoff_flags();
+     printf("ANS1 warm: CPU control %#x\n", control);
+     if (!(control & BIT(4))) {
+         printf("ANS1 warm: CPU is not running, nothing inherited\n");
+         done = 1;
+         return 0;
+     }
++    warm_report[2] = 3;
+     if (!(warm_handoff_flags() & WARM_HANDOFF_STORAGE_SYNCED)) {
+         printf("ANS1 warm: the previous OS's session is open and the loader did not state that "
+                "storage is flushed; coprocessor left running, disk not started\n");
+@@ -496,28 +614,42 @@ int ans1_warm_takeover(void)
+         free(akf);
+         return -1;
+     }
+-    int ret = rtkit_adopted_sleep(rtk, ANS1_ADOPT_TIMEOUT);
++    int ret = rtkit_adopted_sleep(rtk, ANS1_ADOPT_TIMEOUT, &warm_report[6]);
++    warm_report[3] = ret;
+     rtkit_free(rtk);
+     if (ret) {
+         printf("ANS1 warm: sleep request failed (%d); CPU left running, disk not started\n", ret);
+         free(akf);
+         return -1;
+     }
++    warm_report[2] = 4;
+ 
+     akf_cpu_stop(akf);
+     udelay(10000);
+     control = read32(base + 0x28);
++    warm_report[5] = control;
+     free(akf);
+     if (control & BIT(4)) {
+         printf("ANS1 warm: run bit did not clear (%#x)\n", control);
+         return -1;
+     }
++    warm_report[2] = 5;
++    ans1_warm_read_marker(node);
+     pmgr_adt_power_disable("/arm-io/ans");
++    warm_report[2] = 6;
+     printf("ANS1 warm: previous session put to sleep, CPU stopped (%#x), power state off\n",
+            control);
+     done = 1;
+     return 1;
+ }
++
++int ans1_warm_takeover(void)
++{
++    int ret = ans1_warm_takeover_run();
++
++    warm_report[1] = ret;
++    return ret;
++}
+ #endif
+ 
+ void ans1_shutdown(void)
+diff --git a/src/ans1.h b/src/ans1.h
+index c9d3bb8..02cff37 100644
+--- a/src/ans1.h
++++ b/src/ans1.h
+@@ -9,6 +9,11 @@ bool ans1_read_main_storage(u64 lba, void *buffer);
+ void ans1_shutdown(void);
+ #if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
+ int ans1_warm_takeover(void);
++
++/* What the takeover found and did, as published in /chosen (kboot.c) */
++#define ANS1_WARM_REPORT_CELLS 16
++#define ANS1_WARM_REPORT_PROP  "apple,ans-warm-takeover"
++void ans1_warm_report(u32 cells[ANS1_WARM_REPORT_CELLS]);
+ #endif
+ bool ans1_init(void);
+ 
+diff --git a/src/kboot.c b/src/kboot.c
+index 7a9f535..df122e2 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -6,6 +6,7 @@
+ #include "adt.h"
+ #include "apcie_nvme.h"
+ #include "akf_fw.h"
++#include "ans1.h"
+ #include "assert.h"
+ #include "clk.h"
+ #include "dapf.h"
+@@ -319,6 +320,12 @@ static int dt_set_chosen(void)
+         fdt_setprop_u32(dt, node, "apple,aop-handoff-selected", 0) ||
+         fdt_setprop_u32(dt, node, "apple,aop-handoff-stable", 0))
+         bail("FDT: couldn't reserve AOP handoff certificate properties\n");
++#ifdef WARM_PLATFORM_N102
++    /* Same scheme: what the storage coprocessor takeover found and did. */
++    u32 ans_report[ANS1_WARM_REPORT_CELLS] = {0};
++    if (fdt_setprop(dt, node, ANS1_WARM_REPORT_PROP, ans_report, sizeof(ans_report)))
++        bail("FDT: couldn't reserve the storage takeover report\n");
++#endif
+ 
+     /* J71t: iOS halts with the SPI0 power state off.  The AOP handoff switches
+      * it on and Linux checks the AOP's SPI0 block again before it starts the
+@@ -3539,6 +3546,20 @@ int kboot_boot(void *kernel)
+ #endif
+     warm_quiesce();
+ 
++#ifdef WARM_PLATFORM_N102
++    {
++        u32 ans_report[ANS1_WARM_REPORT_CELLS];
++        int chosen = fdt_path_offset(dt, "/chosen");
++
++        ans1_warm_report(ans_report);
++        for (int i = 0; i < ANS1_WARM_REPORT_CELLS; i++)
++            ans_report[i] = cpu_to_fdt32(ans_report[i]);
++        /* not fatal: the kernel boots without the report */
++        if (chosen < 0 || fdt_setprop_inplace(dt, chosen, ANS1_WARM_REPORT_PROP, ans_report,
++                                              sizeof(ans_report)))
++            printf("FDT: couldn't publish the storage takeover report\n");
++    }
++#endif
+     u32 aop_selected, aop_stable;
+     if (warm_aop_get_certificate(&aop_selected, &aop_stable)) {
+         int chosen = fdt_path_offset(dt, "/chosen");
+diff --git a/src/rtkit.c b/src/rtkit.c
+index 49b7171..7aff65f 100644
+--- a/src/rtkit.c
++++ b/src/rtkit.c
+@@ -939,7 +939,8 @@ bool rtkit_sleep(rtkit_dev_t *rtk)
+  * 0: asleep.  -1: a request could not be sent.  -2/-3: no acknowledgement of
+  * the AP / coprocessor power state within the time.
+  */
+-static int rtkit_adopted_wait(rtkit_dev_t *rtk, bool ap, u8 target, u32 timeout_usec, u32 *dropped)
++static __attribute__((cold)) int rtkit_adopted_wait(rtkit_dev_t *rtk, bool ap, u8 target, u32 timeout_usec, u32 *dropped,
++                              u32 *ack)
+ {
+     u64 timeout = timeout_calculate(timeout_usec);
+     struct rtkit_message msg;
+@@ -951,9 +952,11 @@ static int rtkit_adopted_wait(rtkit_dev_t *rtk, bool ap, u8 target, u32 timeout_
+         u8 state = FIELD_GET(MGMT_PWR_STATE, msg.msg);
+         if (msg.ep == RTKIT_EP_MGMT && type == MGMT_MSG_AP_PWR_STATE_ACK && ap) {
+             /* protocol 10 acknowledges the quiesce request with state 0 */
++            *ack = msg.msg;
+             if (state == target || state == RTKIT_POWER_OFF)
+                 return 0;
+         } else if (msg.ep == RTKIT_EP_MGMT && type == MGMT_MSG_IOP_PWR_STATE_ACK && !ap) {
++            *ack = msg.msg;
+             if (state == target)
+                 return 0;
+         }
+@@ -963,28 +966,37 @@ static int rtkit_adopted_wait(rtkit_dev_t *rtk, bool ap, u8 target, u32 timeout_
+     return -1;
+ }
+ 
+-int rtkit_adopted_sleep(rtkit_dev_t *rtk, u32 timeout_usec)
++__attribute__((cold)) int rtkit_adopted_sleep(rtkit_dev_t *rtk, u32 timeout_usec, u32 info[3])
+ {
+     struct rtkit_message msg;
+     u32 dropped = 0;
++    int ret = 0;
+ 
++    /* info: low words of the two acknowledgements as received (0xffffffff:
++     * none came), and the count of dropped messages */
++    info[0] = info[1] = UINT32_MAX;
+     msg.ep = RTKIT_EP_MGMT;
+     msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
+               FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_QUIESCED);
+     if (!rtk->iop_ops->send(rtk, &msg))
+-        return -1;
+-    if (rtkit_adopted_wait(rtk, true, RTKIT_POWER_QUIESCED, timeout_usec, &dropped))
+-        return -2;
++        ret = -1;
++    else if (rtkit_adopted_wait(rtk, true, RTKIT_POWER_QUIESCED, timeout_usec, &dropped, &info[0]))
++        ret = -2;
+ 
+-    msg.ep = RTKIT_EP_MGMT;
+-    msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
+-              FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_SLEEP);
+-    if (!rtk->iop_ops->send(rtk, &msg))
+-        return -1;
+-    if (rtkit_adopted_wait(rtk, false, RTKIT_POWER_SLEEP, timeout_usec, &dropped))
+-        return -3;
+-    rtkit_printf("adopted: asleep, %u messages of the previous session dropped\n", dropped);
+-    return 0;
++    if (!ret) {
++        msg.ep = RTKIT_EP_MGMT;
++        msg.msg = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
++                  FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_SLEEP);
++        if (!rtk->iop_ops->send(rtk, &msg))
++            ret = -1;
++        else if (rtkit_adopted_wait(rtk, false, RTKIT_POWER_SLEEP, timeout_usec, &dropped,
++                                    &info[1]))
++            ret = -3;
++    }
++    info[2] = dropped;
++    if (!ret)
++        rtkit_printf("adopted: asleep, %u messages of the previous session dropped\n", dropped);
++    return ret;
+ }
+ #endif
+ 
+diff --git a/src/rtkit.h b/src/rtkit.h
+index 0bee1e6..cb76427 100644
+--- a/src/rtkit.h
++++ b/src/rtkit.h
+@@ -38,7 +38,7 @@ rtkit_dev_t *rtkit_init(const char *name, const struct rtkit_iop_ops *iop_ops, v
+ bool rtkit_quiesce(rtkit_dev_t *rtk);
+ bool rtkit_sleep(rtkit_dev_t *rtk);
+ #if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
+-int rtkit_adopted_sleep(rtkit_dev_t *rtk, u32 timeout_usec);
++int rtkit_adopted_sleep(rtkit_dev_t *rtk, u32 timeout_usec, u32 info[3]);
+ #endif
+ void rtkit_free(rtkit_dev_t *rtk);
+ 
+-- 
+2.49.0
+

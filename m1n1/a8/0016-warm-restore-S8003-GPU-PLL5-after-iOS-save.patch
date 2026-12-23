@@ -1,0 +1,123 @@
+From 9c3a2863c252f4e9debbd3baca7ce5f7638f73aa Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 22:47:06 +0100
+Subject: [PATCH 16/41] warm: restore S8003 GPU PLL5 after iOS save
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_quiesce.c | 84 ++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 82 insertions(+), 2 deletions(-)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 9304ffb..7b60f7b 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -402,6 +402,84 @@ static int pmgr_save_latch_restore(void)
+     return (now & PMGR_SAVE_LATCH_BIT) ? -1 : 1;
+ }
+ 
++/*
++ * S8003 GPU PLL.
++ *
++ * The iOS PMGR save path parks PLL5 in bypass (0x88001010).  Unlike a real
++ * sleep/wake, the warm handoff does not run the boot loader that restores the
++ * cold value (0x80001010).  Fender still acknowledges performance-state
++ * requests and applies both GPU rail codes, but its PLL tuple cannot take
++ * effect: ROGUE_CR_TIMER and an ALU workload both run at the 24 MHz reference
++ * rate at every requested state.
++ *
++ * Device A/B, j71t S8003, 2026-11-21: with GFX off, changing this one word
++ * from the parked value to the cold value changed the same warm-kernel ALU
++ * workload from 330.25 ms to 11.21 ms; restoring the parked value returned it
++ * to 330.25 ms.  No other register changed in that test.
++ *
++ * Restore it only while the GFX domain is physically off, after the inherited
++ * Fender state has been retired.  The write and bit-25 poll are the reverse
++ * of AppleS8000PMGR_saveParkClocks_vtA28.  S8000 is deliberately not inferred
++ * from the S8003 result.
++ */
++#define S8003_PLL5_REG       0x14000
++#define S8003_PLL5_COLD      0x80001010
++#define S8003_PLL5_PARKED    0x88001010
++#define S8003_PLL_PENDING    BIT(25)
++#define S8003_PLL_POLL_READS 1000000
++
++static int s8003_gpu_pll_restore(void)
++{
++    if (chip_id != S8003)
++        return 0;
++
++    int sgx_path[8];
++    int pmgr_path[8];
++    u64 base;
++    u32 len = 0;
++    const u32 *gates;
++    int sgx_node = adt_path_offset_trace(adt, "/arm-io/sgx", sgx_path);
++    if (sgx_node < 0 ||
++        !(gates = adt_getprop(adt, sgx_node, "clock-gates", &len)) ||
++        len < sizeof(*gates) ||
++        adt_path_offset_trace(adt, "/arm-io/pmgr", pmgr_path) < 0 ||
++        adt_get_reg(adt, pmgr_path, "reg", 0, &base, NULL) < 0) {
++        printf("warm quiesce: GPU PLL5: no SGX gate or PMGR register block, skipped\n");
++        return -1;
++    }
++
++    u32 raw = 0;
++    if (pmgr_get_ps_raw(gates[0], &raw) < 0 || (raw & 0xf) != PMGR_PS_PWRGATE ||
++        pmgr_ps_actual(raw) != PMGR_PS_PWRGATE) {
++        printf("warm quiesce: GPU PLL5: GFX is not physically off (state %#010x), skipped\n",
++               raw);
++        return -1;
++    }
++
++    u64 reg = base + S8003_PLL5_REG;
++    u32 old = read32(reg);
++    printf("warm quiesce: GPU PLL5 %#lx is %#010x\n", reg, old);
++    if (old == S8003_PLL5_COLD)
++        return 0;
++    if (old != S8003_PLL5_PARKED) {
++        printf("warm quiesce: GPU PLL5: neither parked nor cold, nothing written\n");
++        return -1;
++    }
++
++    write32(reg, S8003_PLL5_COLD);
++    u32 reads = 0;
++    u32 now;
++    do {
++        now = read32(reg);
++    } while ((now & S8003_PLL_PENDING) && ++reads < S8003_PLL_POLL_READS);
++    printf("warm quiesce: GPU PLL5 %#010x -> %#010x\n", old, now);
++    if ((now & S8003_PLL_PENDING) || now != S8003_PLL5_COLD) {
++        printf("warm quiesce: GPU PLL5: did not settle at the cold value\n");
++        return -1;
++    }
++    return 1;
++}
++
+ /*
+  * PMGR voltage sequencer hold.
+  *
+@@ -518,8 +596,9 @@ static int seq_hold_release(void)
+  * the table reads either the parked or the cold value.  Left out, so still
+  * different from a cold boot: clock 12 and PLL2 (1200 MHz, the MIPI DSI
+  * source; no consumer on an eDP board, and a PLL relock is the one write
+- * here that could stop the SoC), PLL5, and bits 23:20 of clock 30 (2 cold,
+- * 1 parked; meaning unknown).
++ * here that could stop the SoC), and bits 23:20 of clock 30 (2 cold, 1
++ * parked; meaning unknown).  PLL5 is restored separately above because the
++ * S8003 GPU depends on it even though no top-level mux selects it.
+  *
+  * Values: boot loader table of iPad6,12 (S8003) 20H350, equal to the cold
+  * readback of the same device.  The S8000 row uses the same table and has
+@@ -743,6 +822,7 @@ static const struct warm_quiesce_step steps_s8000[] = {
+ #endif
+     {"Voltage sequencer hold released", seq_hold_release},
+     {"PMGR save latch restored", pmgr_save_latch_restore},
++    {"GPU PLL5 restored", s8003_gpu_pll_restore},
+     {"Clock sources restored", clk_sources_restore},
+ };
+ 
+-- 
+2.49.0
+

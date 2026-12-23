@@ -1,0 +1,79 @@
+From f708797cb5b927cf9c36ff3f7fdbc5a04b26c0db Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Tue, 24 Nov 2026 23:53:18 +0100
+Subject: [PATCH 36/41] warm: n102: watchdog stays armed with a host connected
+
+A body that stopped inside a proxy request stayed stopped until someone
+held the buttons. Keep the watchdog (90 s) after a host connects; the
+proxy kicks it while waiting for a request and when one arrives. The
+kernel's watchdog driver takes it over; a kernel that never gets there
+is reset back to the previous OS.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/main.c      | 8 ++++++--
+ src/uartproxy.c | 7 +++++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/main.c b/src/main.c
+index 525004a..d7b3fb4 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -887,7 +887,11 @@ void m1n1_main(void)
+             if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
+                 warm_debug_stage(WARM_STAGE_PROXY_CONNECTED, WARM_COLOR_GREEN, 64);
+ #ifdef WARM_PLATFORM_N102
+-                wdt_disable();
++                /* A host is there. Keep the watchdog: the proxy kicks it while it waits
++                 * for a request and when one arrives (uartproxy.c), so a body that stops
++                 * inside a request, or a kernel that never starts its own watchdog
++                 * driver, is reset back to the previous OS after 90 s. */
++                wdt_arm(90);
+ #endif
+                 while (1) {
+                     warm_debug_stage(WARM_STAGE_UARTPROXY, WARM_COLOR_CYAN, 16);
+@@ -913,7 +917,7 @@ void m1n1_main(void)
+         if (!n102_host_seen &&
+             (iodev_can_write(IODEV_USB0) || iodev_can_write(IODEV_USB_VUART))) {
+             n102_host_seen = true;
+-            wdt_disable();
++            wdt_arm(90); /* kicked by the proxy, see above */
+         }
+ #endif
+         warm_proxy_run_or_chainload();
+diff --git a/src/uartproxy.c b/src/uartproxy.c
+index fd6773a..37f4703 100644
+--- a/src/uartproxy.c
++++ b/src/uartproxy.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ 
+ #include "uartproxy.h"
++#include "wdt.h"
+ #include "assert.h"
+ #include "exception.h"
+ #include "iodev.h"
+@@ -152,6 +153,9 @@ int uartproxy_run(struct uartproxy_msg_start *start)
+             // Look for commands from any iodev on startup
+             for (iodev = 0; iodev < IODEV_MAX;) {
+                 u8 b;
++#ifdef WARM_PLATFORM_N102
++                wdt_kick(); /* alive and waiting for a request */
++#endif
+                 if ((iodev_get_usage(iodev) & USAGE_UARTPROXY)) {
+                     iodev_handle_events(iodev);
+                     if (iodev_can_read(iodev) && iodev_read(iodev, &b, 1) == 1) {
+@@ -184,6 +188,9 @@ int uartproxy_run(struct uartproxy_msg_start *start)
+         bytes = iodev_read(iodev, (&request.type) + 1, REQ_SIZE - 4);
+         if (bytes != REQ_SIZE - 4)
+             continue;
++#ifdef WARM_PLATFORM_N102
++        wdt_kick(); /* one full deadline for each request */
++#endif
+ 
+         if (checksum(&(request.type), REQ_SIZE - 4) != request.checksum) {
+             memset(&reply, 0, sizeof(reply));
+-- 
+2.49.0
+

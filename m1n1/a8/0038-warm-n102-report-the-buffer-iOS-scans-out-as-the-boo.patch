@@ -1,0 +1,68 @@
+From efebacf19a774238f3f513e83f2e7846f2c2d495 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Wed, 25 Nov 2026 10:33:49 +0100
+Subject: [PATCH 38/41] warm: n102: report the buffer iOS scans out as the boot
+ framebuffer
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index fa98227..3f40586 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -186,8 +186,48 @@ static int dt_set_rng_seed_adt(int node)
+     return 0;
+ }
+ 
++#ifdef WARM_PLATFORM_N102
++/* The loader's boot arguments carry no video record.  With the screen on, iOS 12 leaves the
++ * T7000 pipe scanning one of the three 640x1136 buffers in /vram (bus address = low 32 bits
++ * of the physical one).  Report that buffer; nothing is written to the pipe.  With the
++ * screen off the pipe is clock gated and must not be read: PMGR says which it is. */
++#define N102_PS_DISP0   0x20e0202b0UL
++#define N102_ADP        0x206200000UL
++#define N102_ADP_BASE   0x4030
++#define N102_ADP_STRIDE 0x4038
++static void n102_warm_video(void)
++{
++    u64 vram = 0, vram_size = 0;
++    int path[8];
++
++    if (cur_boot_args.video.base)
++        return;
++    if (adt_path_offset_trace(adt, "/vram", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &vram, &vram_size) < 0)
++        return;
++    u32 ps = read32(N102_PS_DISP0);
++    if ((ps & 0xf0) != 0xf0) {
++        printf("WARM fb: disp0 is off (PS %#x); no framebuffer for Linux\n", ps);
++        return;
++    }
++    u32 bus = read32(N102_ADP + N102_ADP_BASE), stride = read32(N102_ADP + N102_ADP_STRIDE);
++    u64 pa = (vram & ~0xffffffffUL) | (bus & ~0x3fU);
++    printf("WARM fb: pipe base %#x stride %#x, /vram %#lx+%#lx\n", bus, stride, vram, vram_size);
++    if (pa < vram || pa + 640 * 4 * 1136 > vram + vram_size)
++        pa = vram;
++    cur_boot_args.video.base = pa;
++    cur_boot_args.video.stride = 640 * 4;
++    cur_boot_args.video.width = 640;
++    cur_boot_args.video.height = 1136;
++    cur_boot_args.video.depth = 32;
++}
++#endif
++
+ static int dt_set_fb(void)
+ {
++#ifdef WARM_PLATFORM_N102
++    n102_warm_video();
++#endif
+     if (!cur_boot_args.video.base) {
+         printf("FDT: Framebuffer unavailable, skipping framebuffer initialization");
+         return 0;
+-- 
+2.49.0
+

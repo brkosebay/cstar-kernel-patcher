@@ -1,0 +1,3618 @@
+From 084c3685ce363c25d52c5bdc59e43f28a4de06c4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Thu, 19 Nov 2026 15:19:03 +0100
+Subject: [PATCH 01/30] warm: Port the iOS-entered (warm) body onto Orchard's
+ tree
+
+Build with WARM_ENTRY=1 to get the image that the iOS-side loader starts
+from running iOS: EL1 under the resident monitor, MMU off, hardware as iOS
+left it.  Without the flag the build is the normal one.
+
+This is the net source of the linux-a9 warm body (HoolockLinux base plus
+patches/kpp/m1n1-warm-*.patch) carried over unchanged, except:
+- the per-step device-tree trace (200 ms per step) and the dormant
+  live-scanout probe in kboot.c are dropped;
+- the PSCI device-tree step is gone, as Orchard's tree has no PSCI;
+- debug_putc is pinned to its loader-visible offset with .org.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ Makefile            |   7 +
+ config.h            |   9 +
+ src/chickens.c      |  17 ++
+ src/chickens.h      |   1 +
+ src/exception.c     |  60 +++++
+ src/exception_asm.S |  17 ++
+ src/fb.c            | 430 +++++++++++++++++++++++++++++++-
+ src/fb.h            |  14 ++
+ src/heapblock.c     |   5 +-
+ src/kboot.c         | 177 ++++++++++++-
+ src/kboot.h         |   1 +
+ src/main.c          | 588 +++++++++++++++++++++++++++++++++++++++++++-
+ src/memory.c        | 336 +++++++++++++++++++++++--
+ src/memory.h        |   3 +
+ src/pmgr.c          |  61 ++++-
+ src/pmgr.h          |   5 +
+ src/proxy.c         |   6 +
+ src/proxy.h         |   1 +
+ src/smp.c           | 223 +++++++++++++++--
+ src/smp.h           |   4 +
+ src/start.S         | 169 +++++++++++++
+ src/startup.c       |  59 +++++
+ src/usb.c           |  49 +++-
+ src/usb.h           |   2 +
+ src/usb_dwc2.c      |  52 +++-
+ src/usb_dwc2.h      |   1 +
+ src/usb_dwc2_regs.h |   1 +
+ src/warm_debug.h    | 150 +++++++++++
+ src/warm_smp.h      |  77 ++++++
+ 29 files changed, 2463 insertions(+), 62 deletions(-)
+ create mode 100644 src/warm_debug.h
+ create mode 100644 src/warm_smp.h
+
+diff --git a/Makefile b/Makefile
+index bb72266..426586a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -67,6 +67,13 @@ BASE_CFLAGS := -O2 -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
+ 	-fno-stack-protector -mstrict-align -Wa,-march=$(ASM_ARCH) -DASM_ARCH=\"$(ASM_ARCH)\" \
+ 	$(EXTRA_CFLAGS)
+ 
++# WARM_ENTRY=1 builds the body that the iOS-side loader starts from running
++# iOS (EL1, under the resident monitor) instead of from iBoot/pongoOS.  It is a
++# different image from the normal one; see src/warm_entry.h.
++ifeq ($(WARM_ENTRY),1)
++BASE_CFLAGS += -DWARM_ENTRY
++endif
++
+ CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
+ 
+ CFG :=
+diff --git a/config.h b/config.h
+index d826a0b..573d372 100644
+--- a/config.h
++++ b/config.h
+@@ -7,6 +7,15 @@
+ #define USE_FB
+ // Disable framebuffer console unless verbose boot is enabled
+ //#define FB_SILENT_MODE
++#ifdef WARM_ENTRY
++// iOS-entered ("warm") body: the proxy on USB is the only way in or out
++#define WARM_PROXY_SECONDS 5
++/* The iOS loader owns a 12 MiB physical canvas and places this heap after
++ * the flat image plus its 2 MiB BSS/stack reserve. */
++#define WARM_DEBUG_HEAP_SIZE (6 * SZ_1M)
++#define WARM_DEBUG_TRACE_PA 0x87ed58000ULL
++#define WARM_DEBUG_TRACE_MAGIC 0x5746523154524143ULL /* WFR1TRAC */
++#endif
+ // Initialize USB early and break into proxy if device is opened within this time (sec)
+ //#define EARLY_PROXY_TIMEOUT 5
+ 
+diff --git a/src/chickens.c b/src/chickens.c
+index 7fd4bc2..07d846f 100644
+--- a/src/chickens.c
++++ b/src/chickens.c
+@@ -182,6 +182,23 @@ const struct midr_part_info midr_part_info_unknown = {
+ 
+ const struct midr_part_features *cpu_features = &features_unknown;
+ 
++void init_cpu_features_only(void)
++{
++    uint64_t midr = mrs(MIDR_EL1);
++    int part = FIELD_GET(MIDR_PART, midr);
++
++    cpu_features = &features_unknown;
++    for (size_t i = 0; i < sizeof(midr_parts) / sizeof(midr_parts[0]); i++) {
++        if (midr_parts[i].part == part) {
++            cpu_features = midr_parts[i].features;
++            printf("  CPU feature profile: %s\n", midr_parts[i].name);
++            return;
++        }
++    }
++
++    printf("  CPU feature profile: Unknown (part 0x%x)\n", part);
++}
++
+ void init_cpu(void)
+ {
+     const struct midr_part_info *midr_part_info = NULL;
+diff --git a/src/chickens.h b/src/chickens.h
+index 50f776b..8421bbf 100644
+--- a/src/chickens.h
++++ b/src/chickens.h
+@@ -4,5 +4,6 @@
+ #define __CHICKENS_H__
+ 
+ void init_cpu(void);
++void init_cpu_features_only(void);
+ 
+ #endif
+diff --git a/src/exception.c b/src/exception.c
+index ded20c4..e22b4b6 100644
+--- a/src/exception.c
++++ b/src/exception.c
+@@ -1,9 +1,12 @@
+ /* SPDX-License-Identifier: MIT */
+ 
++#include "../config.h"
++
+ #include "exception.h"
+ #include "aic.h"
+ #include "aic_regs.h"
+ #include "cpu_regs.h"
++#include "fb.h"
+ #include "gxf.h"
+ #include "iodev.h"
+ #include "memory.h"
+@@ -18,6 +21,45 @@ void *el0_stack_base = (void *)(u64)(&el0_stack[EL0_STACK_SIZE]);
+ extern char _vectors_start[0];
+ extern char _el1_vectors_start[0];
+ 
++#ifdef WARM_ENTRY
++__attribute__((noreturn)) void warm_fault_restore(const struct warm_fault_context *ctx);
++__attribute__((noreturn)) void warm_debug_exception_minimal(u64 esr, u64 elr, u64 far,
++                                                            u64 spsr, u64 mpidr);
++
++static __attribute__((noreturn, unused)) void warm_capture_exception(u64 *regs)
++{
++    struct warm_fault_context ctx = {
++        .el1_esr = mrs(ESR_EL1),
++        .el1_elr = mrs(ELR_EL1),
++        .el1_far = mrs(FAR_EL1),
++        .el1_spsr = mrs(SPSR_EL1),
++        .sprr_config = mrs(SYS_IMP_APL_SPRR_CONFIG_EL1),
++        .mpidr = mrs(MPIDR_EL1),
++        .x18 = regs[18],
++        .lr = regs[30],
++        .sp = (u64)(regs + 32),
++        .tpidr = mrs(TPIDR_EL1),
++        .vbar = mrs(VBAR_EL1),
++        .sctlr = mrs(SCTLR_EL1),
++        .tcr = mrs(TCR_EL1),
++        .ttbr0 = mrs(TTBR0_EL1),
++        .ttbr1 = mrs(TTBR1_EL1),
++        .mair = mrs(MAIR_EL1),
++    };
++    if (ctx.sprr_config & SPRR_CONFIG_EN) {
++        ctx.gxf_config = mrs(SYS_IMP_APL_GXF_CONFIG_EL1);
++        ctx.gxf_status = mrs(SYS_IMP_APL_GXF_STATUS_EL1);
++        ctx.guarded = !!(ctx.gxf_status & GXF_STATUS_GUARDED);
++        ctx.gl1_esr = mrs(SYS_IMP_APL_ESR_GL1);
++        ctx.gl1_elr = mrs(SYS_IMP_APL_ELR_GL1);
++        ctx.gl1_far = mrs(SYS_IMP_APL_FAR_GL1);
++        ctx.gl1_spsr = mrs(SYS_IMP_APL_SPSR_GL1);
++    }
++    warm_fault_restore(&ctx);
++    __builtin_unreachable();
++}
++#endif
++
+ volatile enum exc_guard_t exc_guard = GUARD_OFF;
+ volatile int exc_count = 0;
+ 
+@@ -154,10 +196,17 @@ void exception_initialize(void)
+             break;
+     }
+ 
++#ifdef WARM_ENTRY
++    /* Preserve the fully-masked DAIF state installed by the KJump
++     * trampoline.  Warm iOS leaves pending AIC/peripheral sources and
++     * unmasking here vectors before aic_init() owns that state. */
++    __asm__ volatile("nop" ::: "memory");
++#else
+     if (is_boot_cpu())
+         msr(DAIF, 0 << 6); // Enable SError, IRQ and FIQ
+     else
+         msr(DAIF, 3 << 6); // Disable IRQ and FIQ
++#endif
+ 
+     if (in_el2()) {
+         // Set up a sane HCR_EL2
+@@ -255,6 +304,11 @@ void exc_sync(u64 *regs)
+     u64 spsr = in_gl ? mrs(SYS_IMP_APL_SPSR_GL1) : (el3 ? mrs(SPSR_EL3) : mrs(SPSR_EL1));
+     u64 esr = in_gl ? mrs(SYS_IMP_APL_ESR_GL1) : (el3 ? mrs(ESR_EL3) : mrs(ESR_EL1));
+     u64 elr = in_gl ? mrs(SYS_IMP_APL_ELR_GL1) : (el3 ? mrs(ELR_EL3) : mrs(ELR_EL1));
++#ifdef WARM_ENTRY
++    u64 far = in_gl ? mrs(SYS_IMP_APL_FAR_GL1) : (el3 ? mrs(FAR_EL3) : mrs(FAR_EL1));
++    warm_debug_exception_minimal(esr, elr, far, spsr, mrs(MPIDR_EL1));
++    __builtin_unreachable();
++#endif
+ 
+     u32 elsp = spsr & SPSR_M_EL;
+     u32 ec = (esr & ESR_EC) >> ESR_EC_SHIFT;
+@@ -462,6 +516,12 @@ void exc_fiq(u64 *regs)
+ 
+ void exc_serr(u64 *regs)
+ {
++#ifdef WARM_ENTRY
++    warm_debug_exception_minimal(mrs(ESR_EL1), mrs(ELR_EL1), mrs(FAR_EL1),
++                                 mrs(SPSR_EL1), mrs(MPIDR_EL1));
++    __builtin_unreachable();
++#endif
++
+     if (!(exc_guard & GUARD_SILENT))
+         printf("Exception: SError\n");
+ 
+diff --git a/src/exception_asm.S b/src/exception_asm.S
+index e278dfe..29503b3 100644
+--- a/src/exception_asm.S
++++ b/src/exception_asm.S
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ 
++#include "../config.h"
+ #include "exception.h"
+ #include "memory.h"
+ 
+@@ -13,7 +14,11 @@
+ .globl _v_sp0_sync
+ .type _v_sp0_sync, @function
+ _v_sp0_sync:
++#ifdef WARM_ENTRY
++    nop
++#else
+     msr pan, #0
++#endif
+     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
+     str x30, [sp, #-16]!
+     bl _exc_entry
+@@ -24,7 +29,11 @@ _v_sp0_sync:
+ .globl _v_sp0_irq
+ .type _v_sp0_irq, @function
+ _v_sp0_irq:
++#ifdef WARM_ENTRY
++    nop
++#else
+     msr pan, #0
++#endif
+     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
+     str x30, [sp, #-16]!
+     bl _exc_entry
+@@ -35,7 +44,11 @@ _v_sp0_irq:
+ .globl _v_sp0_fiq
+ .type _v_sp0_fiq, @function
+ _v_sp0_fiq:
++#ifdef WARM_ENTRY
++    nop
++#else
+     msr pan, #0
++#endif
+     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
+     str x30, [sp, #-16]!
+     bl _exc_entry
+@@ -46,7 +59,11 @@ _v_sp0_fiq:
+ .globl _v_sp0_serr
+ .type _v_sp0_serr, @function
+ _v_sp0_serr:
++#ifdef WARM_ENTRY
++    nop
++#else
+     msr pan, #0
++#endif
+     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
+     str x30, [sp, #-16]!
+     bl _exc_entry
+diff --git a/src/fb.c b/src/fb.c
+index ba606b2..27edbcc 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ 
+ #include "fb.h"
++#include "adt.h"
+ #include "assert.h"
+ #include "iodev.h"
+ #include "malloc.h"
+@@ -77,7 +78,10 @@ struct image orig_logo;
+ 
+ void fb_update(void)
+ {
+-    memcpy128(fb.hwptr, fb.ptr, fb.size);
++    if (fb.ptr != fb.hwptr)
++        memcpy128(fb.hwptr, fb.ptr, fb.size);
++    else
++        sysop("dsb sy");
+ }
+ 
+ static void fb_clear_font_row(u32 row)
+@@ -504,6 +508,430 @@ void fb_set_active(bool active)
+         iodev_console_kick();
+ }
+ 
++#ifdef WARM_ENTRY
++/*
++ * A9 warm-display adoption.
++ *
++ * XNU leaves ADBE scanning one of the three 12 MiB /vram banks through the
++ * old S5L8960X DART.  Bank 2 contains this running m1n1 image, so the live
++ * IOVA is redirected to bank 0 through a private root/L2 clone in bank 1.
++ * The original XNU tables are never rewritten.
++ */
++#define WARM_ADP_FRAME  0x1034
++#define WARM_ADP_BASE   0x4030
++#define WARM_ADP_STRIDE 0x4038
++#define WARM_ADP_TAG    0x3fU
++
++#define WARM_DART_COMMAND          0x00
++#define WARM_DART_COMMAND_INVALIDATE BIT(1)
++#define WARM_DART_COMMAND_BUSY     BIT(3)
++#define WARM_DART_COMMAND_SID(sid) BIT(8 + (sid))
++#define WARM_DART_TCR              0x0c
++#define WARM_DART_TTBR(sid, idx)   (0x40 + 4 * ((sid) * 4 + (idx)))
++#define WARM_DART_TTBR_VALID       BIT(31)
++#define WARM_DART_PTE_VALID        BIT(0)
++#define WARM_DART_PTE_ADDR         GENMASK(35, 12)
++#define WARM_DART_TTBR_ADDR        GENMASK(23, 0)
++
++#define WARM_FB_BANKS              3
++#define WARM_FB_SHADOW_OFFSET      0x10000
++#define WARM_FB_MAX_L2             8
++
++static u64 warm_fb_dart_reserve_base;
++static size_t warm_fb_dart_reserve_size;
++static bool warm_fb_console_active;
++
++bool fb_warm_console_live(void)
++{
++    return warm_fb_console_active;
++}
++
++bool fb_warm_get_dart_reserve(u64 *base, size_t *size)
++{
++    if (!warm_fb_dart_reserve_size)
++        return false;
++    *base = warm_fb_dart_reserve_base;
++    *size = warm_fb_dart_reserve_size;
++    return true;
++}
++
++static int warm_fb_dart_lookup(u64 regs, u32 sid, u32 bus, u64 *pa)
++{
++    u32 ttbr = read32(regs + WARM_DART_TTBR(sid, bus >> 30));
++    if (!(ttbr & WARM_DART_TTBR_VALID))
++        return -1;
++    u64 *l1 = (u64 *)((u64)(ttbr & WARM_DART_TTBR_ADDR) << 12);
++    u64 l1e = l1[(bus >> 21) & 0x1ff];
++    if (!(l1e & WARM_DART_PTE_VALID))
++        return -1;
++    u64 *l2 = (u64 *)(l1e & WARM_DART_PTE_ADDR);
++    u64 l2e = l2[(bus >> 12) & 0x1ff];
++    if (!(l2e & WARM_DART_PTE_VALID))
++        return -1;
++    *pa = (l2e & WARM_DART_PTE_ADDR) | (bus & 0xfff);
++    return 0;
++}
++
++static bool warm_fb_dart_invalidate(u64 regs, u32 sid)
++{
++    write32(regs + WARM_DART_COMMAND,
++            WARM_DART_COMMAND_SID(sid) | WARM_DART_COMMAND_INVALIDATE);
++    for (u32 i = 0; i < 1000000; i++) {
++        if (!(read32(regs + WARM_DART_COMMAND) & WARM_DART_COMMAND_BUSY))
++            return true;
++    }
++    return false;
++}
++
++static bool warm_fb_adopt_scanout(void)
++{
++    int path[8];
++    u64 adp = 0, darts[2] = {0}, vram = 0, vram_size = 0;
++    size_t bank_size = 0xc00000;
++
++    warm_fb_dart_reserve_base = 0;
++    warm_fb_dart_reserve_size = 0;
++    if (cur_boot_args.video.base == 0) {
++        printf("WARM fb: boot_args has no framebuffer base\n");
++        return false;
++    }
++    if (adt_path_offset_trace(adt, "/vram", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &vram, &vram_size) < 0 ||
++        vram != cur_boot_args.video.base || vram_size < WARM_FB_BANKS * bank_size ||
++        adt_path_offset_trace(adt, "/arm-io/disp0", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &adp, NULL) < 0 ||
++        adt_path_offset_trace(adt, "/arm-io/dart-disp0", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &darts[0], NULL) < 0 ||
++        adt_get_reg(adt, path, "reg", 1, &darts[1], NULL) < 0) {
++        printf("WARM fb: ADT display geometry is incomplete\n");
++        return false;
++    }
++
++    u32 frame0 = read32(adp + WARM_ADP_FRAME) & 0xffff;
++    mdelay(50);
++    u32 frame1 = read32(adp + WARM_ADP_FRAME) & 0xffff;
++    u32 bus = read32(adp + WARM_ADP_BASE) & ~WARM_ADP_TAG;
++    u32 stride = read32(adp + WARM_ADP_STRIDE) & ~WARM_ADP_TAG;
++    if (frame0 == frame1 || stride != 0x1800) {
++        printf("WARM fb: inactive scanout frame=%#x->%#x stride=%#x\n", frame0, frame1,
++               stride);
++        return false;
++    }
++
++    u64 dart = 0, source = 0;
++    u32 stream = 0, matches = 0;
++    for (u32 window = 0; window < ARRAY_SIZE(darts); window++) {
++        u32 tcr = read32(darts[window] + WARM_DART_TCR);
++        for (u32 sid = 0; sid < 4; sid++) {
++            u64 pa = 0;
++            if (!((tcr >> (8 * sid)) & BIT(7)) ||
++                warm_fb_dart_lookup(darts[window], sid, bus, &pa))
++                continue;
++            dart = darts[window];
++            stream = sid;
++            source = pa;
++            matches++;
++        }
++    }
++    if (matches != 1 || source < vram || source >= vram + WARM_FB_BANKS * bank_size ||
++        (source - vram) % bank_size) {
++        printf("WARM fb: ambiguous scanout bus=%#x pa=%#lx matches=%u\n", bus, source,
++               matches);
++        return false;
++    }
++
++    u32 source_bank = (source - vram) / bank_size;
++    for (size_t offset = 0; offset < bank_size; offset += SZ_4K) {
++        u64 pa = 0;
++        if (warm_fb_dart_lookup(dart, stream, bus + offset, &pa) || pa != source + offset) {
++            printf("WARM fb: non-linear bank %u at +%#lx\n", source_bank, offset);
++            return false;
++        }
++    }
++
++    {
++        /* Always move the live scanout onto a private, known-reserved DART
++         * tree.  When iOS already scans bank 0 the old shortcut retained
++         * XNU-owned table pages, which Linux could legitimately reuse and
++         * turned the display into repeated slices before the fault recorder
++         * could render.  Rewriting bank 0 to bank 0 is harmless. */
++        u32 root_index = bus >> 30;
++        if ((bus + bank_size - 1) >> 30 != root_index) {
++            printf("WARM fb: scanout crosses a DART root boundary\n");
++            return false;
++        }
++        u64 shadow_root_pa = vram + bank_size + WARM_FB_SHADOW_OFFSET;
++        u64 *shadow_root = (u64 *)shadow_root_pa;
++        u32 ttbr_reg = WARM_DART_TTBR(stream, root_index);
++        u32 old_ttbr = read32(dart + ttbr_reg);
++        u64 *old_root = (u64 *)((u64)(old_ttbr & WARM_DART_TTBR_ADDR) << 12);
++        memcpy(shadow_root, old_root, SZ_4K);
++
++        u16 cloned_indices[WARM_FB_MAX_L2];
++        u32 cloned = 0;
++        for (size_t offset = 0; offset < bank_size; offset += SZ_4K) {
++            u32 i = ((bus + offset) >> 21) & 0x1ff;
++            bool found = false;
++            for (u32 n = 0; n < cloned; n++)
++                if (cloned_indices[n] == i)
++                    found = true;
++            if (found)
++                continue;
++            if (cloned >= WARM_FB_MAX_L2) {
++                printf("WARM fb: too many L2 tables\n");
++                return false;
++            }
++            u64 old_l1e = shadow_root[i];
++            u64 shadow_l2_pa = shadow_root_pa + (cloned + 1) * SZ_4K;
++            memcpy((void *)shadow_l2_pa, (void *)(old_l1e & WARM_DART_PTE_ADDR), SZ_4K);
++            shadow_root[i] = (old_l1e & ~WARM_DART_PTE_ADDR) | shadow_l2_pa;
++            cloned_indices[cloned++] = i;
++        }
++
++        for (size_t offset = 0; offset < bank_size; offset += SZ_4K) {
++            u32 i = ((bus + offset) >> 21) & 0x1ff;
++            u64 *shadow_l2 = (u64 *)(shadow_root[i] & WARM_DART_PTE_ADDR);
++            u32 j = ((bus + offset) >> 12) & 0x1ff;
++            shadow_l2[j] = (shadow_l2[j] & ~WARM_DART_PTE_ADDR) | (vram + offset);
++        }
++
++        size_t shadow_size = (cloned + 1) * SZ_4K;
++        sysop("dsb sy");
++        u32 new_ttbr = (old_ttbr & ~WARM_DART_TTBR_ADDR) |
++                       ((shadow_root_pa >> 12) & WARM_DART_TTBR_ADDR);
++        write32(dart + ttbr_reg, new_ttbr);
++        sysop("dsb sy");
++        if (!warm_fb_dart_invalidate(dart, stream)) {
++            write32(dart + ttbr_reg, old_ttbr);
++            sysop("dsb sy");
++            warm_fb_dart_invalidate(dart, stream);
++            printf("WARM fb: DART invalidate timed out\n");
++            return false;
++        }
++
++        u64 start = 0, middle = 0, end = 0;
++        if (warm_fb_dart_lookup(dart, stream, bus, &start) ||
++            warm_fb_dart_lookup(dart, stream, bus + bank_size / 2, &middle) ||
++            warm_fb_dart_lookup(dart, stream, bus + bank_size - SZ_4K, &end) ||
++            start != vram || middle != vram + bank_size / 2 ||
++            end != vram + bank_size - SZ_4K) {
++            write32(dart + ttbr_reg, old_ttbr);
++            sysop("dsb sy");
++            warm_fb_dart_invalidate(dart, stream);
++            printf("WARM fb: post-remap verification failed; restored old TTBR\n");
++            return false;
++        }
++
++        u32 post_frame0 = read32(adp + WARM_ADP_FRAME) & 0xffff;
++        mdelay(50);
++        u32 post_frame1 = read32(adp + WARM_ADP_FRAME) & 0xffff;
++        if (post_frame0 == post_frame1) {
++            write32(dart + ttbr_reg, old_ttbr);
++            sysop("dsb sy");
++            warm_fb_dart_invalidate(dart, stream);
++            printf("WARM fb: frame counter stopped after remap; restored old TTBR\n");
++            return false;
++        }
++        warm_fb_dart_reserve_base = shadow_root_pa;
++        warm_fb_dart_reserve_size = shadow_size;
++    }
++
++    /* iBoot describes this panel as a 2048x1536 landscape buffer, while the
++     * retained iOS plane is the same 12 MiB bank scanned in portrait.  Linux
++     * and the direct console must consume the live geometry, not iBoot's. */
++    cur_boot_args.video.base = vram;
++    cur_boot_args.video.width = 1536;
++    cur_boot_args.video.height = 2048;
++    cur_boot_args.video.stride = 0x1800;
++    printf("WARM fb: scanout bank %u -> bank 0, frame=%#x->%#x bus=%#x\n", source_bank,
++           frame0, frame1, bus);
++    return true;
++}
++
++static void warm_fb_draw_text(u32 x, u32 y, const char *text, u32 scale, rgb_t color)
++{
++    while (*text) {
++        u8 c = *text++;
++        if (c < 0x20 || c >= 0x7f)
++            c = '?';
++        for (u32 gy = 0; gy < console.font.height; gy++) {
++            for (u32 gx = 0; gx < console.font.width; gx++) {
++                u8 alpha = font_get_pixel(c, gx, gy).r;
++                if (!alpha)
++                    continue;
++                rgb_t pixel = {
++                    .r = color.r * alpha / 255,
++                    .g = color.g * alpha / 255,
++                    .b = color.b * alpha / 255,
++                };
++                for (u32 sy = 0; sy < scale; sy++)
++                    for (u32 sx = 0; sx < scale; sx++)
++                        fb_set_pixel(x + gx * scale + sx, y + gy * scale + sy, pixel);
++            }
++        }
++        x += console.font.width * scale;
++    }
++}
++
++static void warm_fb_outline(u32 x, u32 y, u32 w, u32 h, u32 thickness, rgb_t color)
++{
++    fb_fill(x, y, w, thickness, color);
++    fb_fill(x, y + h - thickness, w, thickness, color);
++    fb_fill(x, y, thickness, h, color);
++    fb_fill(x + w - thickness, y, thickness, h, color);
++}
++
++static void warm_fb_draw_splash(void)
++{
++    const rgb_t black = {7, 9, 14};
++    const rgb_t white = {235, 240, 250};
++    const rgb_t green = {80, 255, 190};
++    const rgb_t muted = {165, 180, 205};
++    const rgb_t magenta = {255, 0, 255};
++    const rgb_t bars[] = {{255, 0, 0}, {0, 255, 0}, {0, 80, 255}, {255, 0, 255}};
++    const char labels[] = "RGBM";
++
++    fb_clear(black);
++    for (u32 i = 0; i < ARRAY_SIZE(bars); i++) {
++        fb_fill(i * fb.width / 4, 0, fb.width / 4, 120, bars[i]);
++        char label[2] = {labels[i], 0};
++        warm_fb_draw_text(i * fb.width / 4 + 24, 24, label, 2, white);
++    }
++
++    warm_fb_outline(80, 180, fb.width - 160, 430, 8, magenta);
++    warm_fb_draw_text(125, 225, "m1n1", 2, white);
++    warm_fb_draw_text(125, 315, "WARM CONSOLE ONLINE", 1, green);
++    warm_fb_draw_text(125, 375, "A9 / j71t / EL1", 1, muted);
++    warm_fb_draw_text(125, 435, "ADBE + DART ADOPTED", 1, muted);
++
++    warm_fb_draw_text(110, 690, "[warm] XNU shutdown handoff       OK", 1, green);
++    warm_fb_draw_text(110, 755, "[warm] m1n1 USB gadget            OK", 1, green);
++    warm_fb_draw_text(110, 820, "[warm] scanout retained           OK", 1, green);
++    warm_fb_draw_text(110, 885, "[warm] DART scanout -> bank0      OK", 1, green);
++    warm_fb_draw_text(110, 950, "[next] native m1n1 log console", 1, white);
++
++    warm_fb_outline(70, 1040, fb.width - 140, 930, 4, (rgb_t){65, 85, 115});
++    warm_fb_draw_text(95, 1060, "m1n1 log", 1, muted);
++    fb_update();
++}
++
++static void warm_fb_hex(char *out, u64 value)
++{
++    static const char digits[] = "0123456789abcdef";
++    out[0] = '0';
++    out[1] = 'x';
++    for (u32 i = 0; i < 16; i++)
++        out[2 + i] = digits[(value >> (60 - 4 * i)) & 0xf];
++    out[18] = 0;
++}
++
++void fb_warm_show_fault(const struct warm_fault_context *ctx)
++{
++    if (!warm_fb_console_active)
++        return;
++
++    char value[19];
++#define WARM_FAULT_ROW(x, y, label, field)                                                   \
++    do {                                                                                     \
++        warm_fb_hex(value, (field));                                                         \
++        warm_fb_draw_text((x), (y), (label), 1, (rgb_t){255, 150, 160});                    \
++        warm_fb_draw_text((x) + 150, (y), value, 1, (rgb_t){255, 255, 255});                \
++    } while (0)
++    fb_fill(40, 240, fb.width - 80, 1210, (rgb_t){70, 0, 8});
++    warm_fb_outline(40, 240, fb.width - 80, 1210, 8, (rgb_t){255, 40, 60});
++    warm_fb_draw_text(80, 280, ctx->guarded ? "WARM EXCEPTION - GUARDED" :
++                                             "WARM EXCEPTION - EL1",
++                      2, (rgb_t){255, 255, 255});
++    WARM_FAULT_ROW(80, 385, "E ESR", ctx->el1_esr);
++    WARM_FAULT_ROW(80, 445, "E ELR", ctx->el1_elr);
++    WARM_FAULT_ROW(80, 505, "E FAR", ctx->el1_far);
++    WARM_FAULT_ROW(80, 565, "E SPSR", ctx->el1_spsr);
++    WARM_FAULT_ROW(80, 625, "CPU", ctx->mpidr);
++    WARM_FAULT_ROW(80, 685, "X18", ctx->x18);
++    WARM_FAULT_ROW(80, 745, "LR", ctx->lr);
++    WARM_FAULT_ROW(80, 805, "SP", ctx->sp);
++    WARM_FAULT_ROW(80, 865, "SCTLR", ctx->sctlr);
++    WARM_FAULT_ROW(80, 925, "TCR", ctx->tcr);
++    WARM_FAULT_ROW(80, 985, "MAIR", ctx->mair);
++    WARM_FAULT_ROW(765, 385, "G ESR", ctx->gl1_esr);
++    WARM_FAULT_ROW(765, 445, "G ELR", ctx->gl1_elr);
++    WARM_FAULT_ROW(765, 505, "G FAR", ctx->gl1_far);
++    WARM_FAULT_ROW(765, 565, "G SPSR", ctx->gl1_spsr);
++    WARM_FAULT_ROW(765, 625, "SPRR", ctx->sprr_config);
++    WARM_FAULT_ROW(765, 685, "GXF CFG", ctx->gxf_config);
++    WARM_FAULT_ROW(765, 745, "GXF ST", ctx->gxf_status);
++    WARM_FAULT_ROW(765, 805, "TPIDR", ctx->tpidr);
++    WARM_FAULT_ROW(765, 865, "VBAR", ctx->vbar);
++    WARM_FAULT_ROW(765, 925, "TTBR0", ctx->ttbr0);
++    WARM_FAULT_ROW(765, 985, "TTBR1", ctx->ttbr1);
++#undef WARM_FAULT_ROW
++    fb_update();
++}
++
++void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far)
++{
++    if (!warm_fb_console_active)
++        return;
++
++    extern volatile u32 warm_chainload_stage;
++    char esr_text[19], elr_text[19], far_text[19], stage_text[19];
++    u64 linux_stage = warm_chainload_stage;
++    warm_fb_hex(esr_text, esr);
++    warm_fb_hex(elr_text, elr);
++    warm_fb_hex(far_text, far);
++    warm_fb_hex(stage_text, linux_stage);
++    fb_fill(70, 580, fb.width - 140, 490, (rgb_t){70, 0, 8});
++    warm_fb_outline(70, 580, fb.width - 140, 490, 8, (rgb_t){255, 40, 60});
++    warm_fb_draw_text(110, 665, "WARM EXCEPTION", 2, (rgb_t){255, 255, 255});
++    warm_fb_draw_text(110, 755, "LINUX STAGE", 1, (rgb_t){255, 210, 80});
++    warm_fb_draw_text(330, 755, stage_text, 1, (rgb_t){255, 255, 255});
++    warm_fb_draw_text(110, 825, "ESR", 1, (rgb_t){255, 150, 160});
++    warm_fb_draw_text(260, 825, esr_text, 1, (rgb_t){255, 255, 255});
++    warm_fb_draw_text(110, 885, "ELR", 1, (rgb_t){255, 150, 160});
++    warm_fb_draw_text(260, 885, elr_text, 1, (rgb_t){255, 255, 255});
++    warm_fb_draw_text(110, 945, "FAR", 1, (rgb_t){255, 150, 160});
++    warm_fb_draw_text(260, 945, far_text, 1, (rgb_t){255, 255, 255});
++    fb_update();
++}
++
++bool fb_init_warm_live(void)
++{
++    if (!warm_fb_adopt_scanout())
++        return false;
++
++    fb.hwptr = (void *)cur_boot_args.video.base;
++    fb.ptr = fb.hwptr;
++    fb.stride = cur_boot_args.video.stride / 4;
++    fb.width = cur_boot_args.video.width;
++    fb.height = cur_boot_args.video.height;
++    fb.depth = cur_boot_args.video.depth & FB_DEPTH_MASK;
++    fb.size = cur_boot_args.video.stride * cur_boot_args.video.height;
++
++    /* Always use the retina font on this 1536x2048 iPad panel.  The inherited
++     * iBoot depth flag describes its old landscape setup and is not reliable
++     * after adopting iOS's portrait scanout. */
++    logo = &logo_256;
++    console.font.ptr = _binary_build_font_retina_bin_start;
++    console.font.width = 16;
++    console.font.height = 32;
++
++    console.margin.rows = 35;
++    console.margin.cols = 5;
++    console.cursor.row = 0;
++    console.cursor.col = 0;
++    console.cursor.max_row = 25;
++    console.cursor.max_col = (fb.width / console.font.width) - 10;
++    console.initialized = true;
++    console.active = false;
++
++    warm_fb_draw_splash();
++    warm_fb_console_active = true;
++    printf("WARM fb: direct console %ux%u stride=%#x at %p, no shadow allocation\n", fb.width,
++           fb.height, fb.stride * 4, fb.ptr);
++    return true;
++}
++#endif
++
+ void fb_shutdown(bool restore_logo)
+ {
+     if (!console.initialized)
+diff --git a/src/fb.h b/src/fb.h
+index 08f52f4..1a466f5 100644
+--- a/src/fb.h
++++ b/src/fb.h
+@@ -30,12 +30,26 @@ typedef enum {
+ 
+ extern fb_t fb;
+ 
++struct warm_fault_context {
++    u64 guarded;
++    u64 el1_esr, el1_elr, el1_far, el1_spsr;
++    u64 gl1_esr, gl1_elr, gl1_far, gl1_spsr;
++    u64 sprr_config, gxf_config, gxf_status;
++    u64 mpidr, x18, lr, sp;
++    u64 tpidr, vbar, sctlr, tcr, ttbr0, ttbr1, mair;
++};
++
+ static inline rgb_t int2rgb(u32 c)
+ {
+     return (rgb_t){c >> 16, c >> 8, c};
+ }
+ 
+ void fb_init(bool clear);
++bool fb_init_warm_live(void);
++bool fb_warm_get_dart_reserve(u64 *base, size_t *size);
++bool fb_warm_console_live(void);
++void fb_warm_show_fault(const struct warm_fault_context *ctx);
++void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far);
+ void fb_shutdown(bool restore_logo);
+ void fb_reinit(void);
+ void fb_update(void);
+diff --git a/src/heapblock.c b/src/heapblock.c
+index 9c5c3a6..d725c31 100644
+--- a/src/heapblock.c
++++ b/src/heapblock.c
+@@ -4,6 +4,7 @@
+ #include "assert.h"
+ #include "types.h"
+ #include "utils.h"
++#include "warm_debug.h"
+ #include "xnuboot.h"
+ 
+ /*
+@@ -49,8 +50,10 @@ void *heapblock_alloc_aligned(size_t size, size_t align)
+ 
+     uintptr_t block = (((uintptr_t)heap_base) + align - 1) & ~(align - 1);
+ 
+-    if (heap_limit && block + size > (uintptr_t)heap_limit)
++    if (heap_limit && block + size > (uintptr_t)heap_limit) {
++        warm_debug_stage(WARM_STAGE_ERR_HEAP_OOM, WARM_COLOR_RED, 64);
+         panic("heapblock: out of memory (%zu bytes at 0x%lx, limit %p)\n", size, block, heap_limit);
++    }
+ 
+     heap_base = (void *)(block + size);
+ 
+diff --git a/src/kboot.c b/src/kboot.c
+index b3a9639..1092257 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -12,6 +12,7 @@
+ #include "devicetree.h"
+ #include "display.h"
+ #include "exception.h"
++#include "fb.h"
+ #include "firmware.h"
+ #include "iodev.h"
+ #include "isp.h"
+@@ -29,6 +30,7 @@
+ #include "types.h"
+ #include "usb.h"
+ #include "utils.h"
++#include "warm_debug.h"
+ #include "xnuboot.h"
+ 
+ #include "libfdt/libfdt.h"
+@@ -298,31 +300,41 @@ static int dt_set_chosen(void)
+     if (node < 0)
+         bail("FDT: /chosen node not found in devtree\n");
+ 
++    const char *system_iboot = system_firmware.iboot ? system_firmware.iboot : "unknown";
++    const char *system_string = system_firmware.string ? system_firmware.string : "unknown";
++    const char *os_iboot = os_firmware.iboot ? os_firmware.iboot : "unknown";
++    const char *os_string = os_firmware.string ? os_firmware.string : "unknown";
++
+     if (is_mac) {
+-        if (fdt_setprop(dt, node, "asahi,iboot1-version", system_firmware.iboot,
+-                        strlen(system_firmware.iboot) + 1))
++        if (fdt_setprop(dt, node, "asahi,iboot1-version", system_iboot,
++                        strlen(system_iboot) + 1))
+             bail("FDT: couldn't set asahi,iboot1-version\n");
+ 
+-        if (fdt_setprop(dt, node, "asahi,system-fw-version", system_firmware.string,
+-                        strlen(system_firmware.string) + 1))
++        if (fdt_setprop(dt, node, "asahi,system-fw-version", system_string,
++                        strlen(system_string) + 1))
+             bail("FDT: couldn't set asahi,system-fw-version\n");
+     }
+ 
+-    if (fdt_setprop(dt, node, "asahi,iboot2-version", os_firmware.iboot,
+-                    strlen(os_firmware.iboot) + 1))
++    if (fdt_setprop(dt, node, "asahi,iboot2-version", os_iboot, strlen(os_iboot) + 1))
+         bail("FDT: couldn't set asahi,iboot2-version\n");
+ 
+-    if (fdt_setprop(dt, node, "asahi,os-fw-version", os_firmware.string,
+-                    strlen(os_firmware.string) + 1))
++    if (fdt_setprop(dt, node, "asahi,os-fw-version", os_string, strlen(os_string) + 1))
+         bail("FDT: couldn't set asahi,os-fw-version\n");
+ 
+     if (fdt_setprop(dt, node, "asahi,m1n1-stage2-version", m1n1_version, strlen(m1n1_version) + 1))
+         bail("FDT: couldn't set asahi,m1n1-stage2-version\n");
+ 
++#ifdef WARM_ENTRY
++    /* The warm path deliberately does not initialize or take ownership of
++     * SEP.  Dereferencing sep_dev here resets CPU0.  Reuse iBoot's existing
++     * ADT random seed, which is the normal cold-path fallback as well. */
++    return dt_set_rng_seed_adt(node);
++#else
+     if (dt_set_rng_seed_sep(node))
+         return dt_set_rng_seed_adt(node);
+ 
+     return 0;
++#endif
+ }
+ 
+ static int dt_set_uboot_config(void)
+@@ -440,8 +452,12 @@ static int dt_set_memory(void)
+             if (!reg)
+                 continue;
+ 
+-            u64 resv_start = fdt64_to_cpu(reg[0]);
+-            u64 resv_len = fdt64_to_cpu(reg[1]);
++            /* FDT properties are only four-byte aligned.  WARM_ENTRY
++             * intentionally reaches kboot with the MMU off, where an
++             * unaligned 64-bit Device-memory load faults even with SCTLR.A
++             * clear.  libfdt's bytewise helpers are safe in both states. */
++            u64 resv_start = fdt64_ld(reg + 0);
++            u64 resv_len = fdt64_ld(reg + 1);
+             u64 resv_end = resv_start + resv_len;
+ 
+             if (resv_start < dram_min) {
+@@ -2193,8 +2209,14 @@ static struct disp_mapping disp_reserved_regions_t602x[] = {
+ 
+ static int dt_set_display(void)
+ {
++#ifndef WARM_ENTRY
+     /* lock dart-disp0 to prevent old software from resetting it */
+     dart_lock_adt("/arm-io/dart-disp0", 0);
++#else
++    /* XNU already quiesced display DMA; do not touch a warm DART merely to
++     * discover below that A9 has no modern DCP reserved-memory fixup. */
++    printf("WARM: skip display DART lock during DT preparation\n");
++#endif
+ 
+     /* Add "/reserved-memory" nodes with iommu mapping and link them to their
+      * devices. The memory is already excluded from usable RAM so these nodes
+@@ -3090,22 +3112,34 @@ static int dt_setup_mtd_phram(void)
+ 
+ int kboot_prepare_dt(void *fdt)
+ {
++    warm_debug_stage(WARM_STAGE_DT_ENTER, WARM_COLOR_PURPLE, 64);
++
+     if (dt) {
+         free(dt);
+         dt = NULL;
+     }
+ 
++#ifndef WARM_ENTRY
+     /* Need to init ISP early to carve out heap */
+     isp_init();
++#else
++    /* The A9 warm ADT contains dart-isp, but probing/powering the cold ISP
++     * here can synchronously wedge before any FDT work is required. */
++    printf("WARM: skip cold ISP probe during DT preparation\n");
++#endif
+ 
++    warm_debug_stage(WARM_STAGE_DT_FDT_SIZE_BEGIN, WARM_COLOR_BLUE, 64);
+     dt_bufsize = fdt_totalsize(fdt);
++    warm_debug_stage(WARM_STAGE_DT_FDT_SIZE_DONE, WARM_COLOR_YELLOW, 64);
+     assert(dt_bufsize);
+ 
+     dt_bufsize += 6 * SZ_16K; // Add 96K of buffer for modifications
+     dt = memalign(DT_ALIGN, dt_bufsize);
++    warm_debug_stage(WARM_STAGE_DT_ALLOC_DONE, WARM_COLOR_LIME, 64);
+ 
+     if (fdt_open_into(fdt, dt, dt_bufsize) < 0)
+         bail("FDT: fdt_open_into() failed\n");
++    warm_debug_stage(WARM_STAGE_DT_OPEN_DONE, WARM_COLOR_CYAN, 64);
+ 
+     if (fdt_add_mem_rsv(dt, (u64)dt, dt_bufsize))
+         bail("FDT: couldn't add reservation for the devtree\n");
+@@ -3155,6 +3189,16 @@ int kboot_prepare_dt(void *fdt)
+         return -1;
+     if (dt_set_pcie_tunables())
+         return -1;
++#ifdef WARM_ENTRY
++    u64 warm_fb_tables = 0;
++    size_t warm_fb_tables_size = 0;
++    if (fb_warm_get_dart_reserve(&warm_fb_tables, &warm_fb_tables_size)) {
++        printf("WARM: reserve cloned display DART tables %#lx+%#lx\n", warm_fb_tables,
++               warm_fb_tables_size);
++        if (fdt_add_mem_rsv(dt, warm_fb_tables, warm_fb_tables_size))
++            bail("FDT: couldn't reserve cloned display DART tables\n");
++    }
++#endif
+     if (dt_set_display())
+         return -1;
+     if (dt_set_gpu(dt))
+@@ -3228,8 +3272,113 @@ int kboot_prepare_dt(void *fdt)
+     return 0;
+ }
+ 
++#ifdef WARM_ENTRY
++/* C* K2.  warm_cstar_capture (start.S) fills this at the warm entry, before
++ * m1n1 installs its own VBAR or enables its MMU.  The initializer keeps the
++ * record in .data, so the BSS clear cannot erase it. */
++struct warm_cstar_entry {
++    u64 magic;
++    u64 ttbr1;
++    u64 tcr;
++    u64 sctlr;
++    u64 vbar;
++    u64 captured;
++    u64 phys_base;
++    u64 mem_size;
++};
++#define WARM_CSTAR_MAGIC 0x324b5241545343ULL /* "CSTARK2" */
++#define WARM_CSTAR_MCI   (SCTLR_M | SCTLR_C | SCTLR_I)
++struct warm_cstar_entry warm_cstar_entry ALIGNED(64) = {.magic = WARM_CSTAR_MAGIC};
++
++static bool cstar_keep_test(const u8 *bitmap, u64 base, u64 pa)
++{
++    u64 page = (pa - base) >> 14;
++    return bitmap[page >> 3] & (1 << (page & 7));
++}
++
++/*
++ * Move the prepared FDT to a host-chosen place inside XNU's DRAM window and
++ * add the C* contract to /chosen.  The host built the keep bitmap and chose
++ * every address; this function re-checks what it can see itself and writes
++ * nothing unless every check passes.  Returns 0 or a distinct error code.
++ */
++u64 kboot_cstar_k2_finalize(u64 dt_dst, u64 dt_max, u64 keep_pa, u64 keep_len)
++{
++    const struct warm_cstar_entry *e = &warm_cstar_entry;
++    u64 base = e->phys_base;
++    u64 size = e->mem_size;
++    u64 pages = (size + SZ_16K - 1) >> 14;
++    u64 root = e->ttbr1 & 0x0000ffffffffc000ULL;
++    u64 sctlr = e->sctlr | WARM_CSTAR_MCI;
++
++    printf("CSTAR K2: entry TTBR1=%#lx TCR=%#lx SCTLR=%#lx VBAR=%#lx\n", e->ttbr1, e->tcr,
++           e->sctlr, e->vbar);
++    if (!dt)
++        return 1;
++    if (e->magic != WARM_CSTAR_MAGIC || e->captured != 1)
++        return 2;
++    if (mrs(TTBR1_EL1) != e->ttbr1 || mrs(TCR_EL1) != e->tcr)
++        return 3;
++    /* m1n1 may only have added M/C/I; mmu_disable() removes exactly those. */
++    if ((mrs(SCTLR_EL1) & ~WARM_CSTAR_MCI) != (e->sctlr & ~WARM_CSTAR_MCI))
++        return 4;
++    if (!e->vbar || (e->vbar & 0x7ff))
++        return 5;
++    if (cur_boot_args.phys_base != base || cur_boot_args.mem_size > size)
++        return 18;
++    if (!size || base + size < base || root < base || root > base + size - SZ_16K)
++        return 6;
++    if (keep_len < (pages + 7) / 8 || keep_len > ALIGN_UP((pages + 7) / 8, SZ_16K) ||
++        (keep_pa & (SZ_16K - 1)) || keep_pa < base || keep_pa > base + size ||
++        keep_len > base + size - keep_pa)
++        return 7;
++    if (!dt_max || (dt_dst & (SZ_16K - 1)) || (dt_max & (SZ_16K - 1)) || dt_dst < base ||
++        dt_dst > base + size || dt_max > base + size - dt_dst)
++        return 8;
++
++    const u8 *bitmap = (const u8 *)keep_pa;
++    if (!cstar_keep_test(bitmap, base, root))
++        return 9;
++    for (u64 pa = dt_dst; pa < dt_dst + dt_max; pa += SZ_16K)
++        if (cstar_keep_test(bitmap, base, pa))
++            return 10;
++    for (u64 pa = keep_pa; pa < keep_pa + keep_len; pa += SZ_16K)
++        if (cstar_keep_test(bitmap, base, pa))
++            return 11;
++    if (dt_dst < keep_pa + keep_len && keep_pa < dt_dst + dt_max)
++        return 12;
++    if ((u64)fdt_totalsize(dt) + SZ_16K > dt_max)
++        return 13;
++
++    void *dst = (void *)dt_dst;
++    if (fdt_open_into(dt, dst, dt_max) < 0)
++        return 14;
++    if (fdt_add_mem_rsv(dst, dt_dst, dt_max))
++        return 15;
++    int node = fdt_path_offset(dst, "/chosen");
++    if (node < 0)
++        return 16;
++    fdt64_t keep[2] = {cpu_to_fdt64(keep_pa), cpu_to_fdt64(keep_len)};
++    if (fdt_setprop_u64(dst, node, "apple,cstar-ttbr1", e->ttbr1) ||
++        fdt_setprop_u64(dst, node, "apple,cstar-tcr", e->tcr) ||
++        fdt_setprop_u64(dst, node, "apple,cstar-sctlr", sctlr) ||
++        fdt_setprop_u64(dst, node, "apple,cstar-vbar", e->vbar) ||
++        fdt_setprop_u64(dst, node, "apple,cstar-phys-base", base) ||
++        fdt_setprop_u64(dst, node, "apple,cstar-mem-size", size) ||
++        fdt_setprop(dst, node, "apple,cstar-keep-bitmap", keep, sizeof(keep)))
++        return 17;
++
++    dt = dst;
++    dt_bufsize = dt_max;
++    printf("CSTAR K2: FDT at %p (%#lx), keep bitmap %#lx+%#lx, window %#lx+%#lx\n", dt, dt_max,
++           keep_pa, keep_len, base, size);
++    return 0;
++}
++#endif
++
+ int kboot_boot(void *kernel)
+ {
++#ifndef WARM_ENTRY
+     mcc_enable_cache();
+     tunables_apply_static();
+     clk_init();
+@@ -3237,6 +3386,14 @@ int kboot_boot(void *kernel)
+     usb_init();
+     pcie_init();
+     dapf_init_all();
++#else
++    /* Linux-to-Linux testing established that retained A9 PMGR, APCIe/DART,
++     * clock and coprocessor state must be adopted, not cold-initialized a
++     * second time.  XNU's late shutdown has already quiesced its drivers;
++     * Linux owns the next hardware bring-up.  USB is already the live proxy
++     * transport and is torn down only at the final chainload boundary. */
++    printf("WARM: preserve hardware state; skip cold kboot init\n");
++#endif
+ 
+     if (chip_id == T8015 || chip_id == T8012) {
+         smc_power_on();
+diff --git a/src/kboot.h b/src/kboot.h
+index 3983367..5d6dbed 100644
+--- a/src/kboot.h
++++ b/src/kboot.h
+@@ -25,6 +25,7 @@ int kboot_set_chosen(const char *name, const char *value);
+ int kboot_set_uboot(const char *name, const char *value);
+ int kboot_prepare_dt(void *fdt);
+ int kboot_boot(void *kernel);
++u64 kboot_cstar_k2_finalize(u64 dt_dst, u64 dt_max, u64 keep_pa, u64 keep_len);
+ 
+ // from rust/usb4.rs
+ u64 rust_usb4_router_uuid(void);
+diff --git a/src/main.c b/src/main.c
+index d4e828c..ff97416 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -8,6 +8,7 @@
+ #include "adt.h"
+ #include "aic.h"
+ #include "cpufreq.h"
++#include "cpu_regs.h"
+ #include "display.h"
+ #include "exception.h"
+ #include "fb.h"
+@@ -29,6 +30,8 @@
+ #include "usb.h"
+ #include "utils.h"
+ #include "wdt.h"
++#include "warm_debug.h"
++#include "warm_smp.h"
+ #include "xnuboot.h"
+ 
+ struct vector_args next_stage;
+@@ -38,6 +41,226 @@ const char *const m1n1_version = version_tag + 12;
+ 
+ u32 board_id = ~0, chip_id = ~0;
+ 
++/* KJump: set by the warm-handoff early-USB block in m1n1_main so the
++ * payload-fallback path does not re-run usb_init on a live gadget. */
++static bool m1n1_usb_early_up = false;
++
++#ifdef WARM_ENTRY
++struct warm_roundtrip_state {
++    u64 sctlr;
++    u64 tcr;
++    u64 mair;
++    u64 ttbr0;
++    u64 ttbr1;
++    u64 cpacr;
++};
++
++struct warm_roundtrip_state warm_roundtrip_state ALIGNED(64);
++struct warm_fault_context warm_fault_context_saved ALIGNED(64);
++_Static_assert(sizeof(struct warm_fault_context) == 23 * sizeof(u64),
++               "warm fault assembly copy size changed");
++void warm_roundtrip_restore(const struct warm_roundtrip_state *state);
++
++#define WARM_ROUNDTRIP_IMAGE_MAGIC 0x5254524e50524f42ULL
++#define WARM_ROUNDTRIP_LOCAL_MAGIC 0x4c4f43414c505242ULL
++#define WARM_ROUNDTRIP_NO_MMU_MAGIC 0x4e4f4d4d55505242ULL
++#define WARM_ROUNDTRIP_SCTLR_MAGIC 0x5343544c52505242ULL
++static volatile u64 warm_roundtrip_no_mmu_result;
++
++__attribute__((noinline)) u64 warm_debug_get_sctlr(void)
++{
++    return mrs(SCTLR_EL1);
++}
++
++volatile const u64 warm_debug_build_magic = 0x5741524d46523131ULL; /* WARMFR11 */
++volatile u32 warm_debug_last_stage;
++volatile u32 warm_debug_stage_history[64];
++volatile u32 warm_debug_stage_count;
++static volatile u32 warm_debug_fault_active;
++
++/* Patched only in the staged copy by kcall16 --stop-stage.  The target is
++ * the identity-resident non-returning latch in the first trampoline page,
++ * which continuously paints all VRAM banks without executing overwritten
++ * m1n1 text. */
++volatile struct {
++    u64 magic;
++    u64 entry;
++    u32 stop_stage;
++    u32 stop_stage_inverse;
++    void (*deferred_wdt_disable)(void);
++} warm_debug_stop_latch = {0x5746524c41544348ULL, 0, 0, ~0u, wdt_disable}; /* WFRLATCH */
++
++static void warm_debug_trace_stage(u32 stage)
++{
++    volatile struct warm_debug_trace *trace =
++        (volatile struct warm_debug_trace *)WARM_DEBUG_TRACE_PA;
++
++    if (trace->magic != WARM_DEBUG_TRACE_MAGIC || trace->version != 2) {
++        trace->magic = 0;
++        trace->version = 2;
++        trace->boot_count = 0;
++        trace->sequence = 0;
++        trace->fault_magic = 0;
++        trace->fault_esr = 0;
++        trace->fault_elr = 0;
++        trace->fault_far = 0;
++        trace->fault_spsr = 0;
++        trace->fault_mpidr = 0;
++    }
++    if (stage == WARM_STAGE_START_C) {
++        trace->boot_count++;
++        trace->sequence = 0;
++        trace->fault_magic = 0;
++        trace->fault_esr = 0;
++        trace->fault_elr = 0;
++        trace->fault_far = 0;
++        trace->fault_spsr = 0;
++        trace->fault_mpidr = 0;
++    }
++    u32 sequence = trace->sequence;
++    trace->history[sequence & (WARM_DEBUG_TRACE_HISTORY - 1)] = stage;
++    trace->last_stage = stage;
++    trace->last_stage_inverse = ~stage;
++    trace->sequence = sequence + 1;
++    __asm__ volatile("dsb sy" ::: "memory");
++    trace->magic = WARM_DEBUG_TRACE_MAGIC;
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++__attribute__((noreturn)) void warm_debug_exception_restored(const struct warm_fault_context *ctx)
++{
++    volatile struct warm_debug_trace *trace =
++        (volatile struct warm_debug_trace *)WARM_DEBUG_TRACE_PA;
++
++    /* A second fault must never overwrite the first ESR/ELR/FAR.  A9 does
++     * not implement architectural PAN, so the warm vectors also replace
++     * their unconditional `msr PAN,#0` with a same-size NOP. */
++    if (warm_debug_fault_active)
++        while (1)
++            sysop("wfi");
++    warm_debug_fault_active = 1;
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    trace->fault_magic = 0;
++    trace->fault_esr = ctx->guarded ? ctx->gl1_esr : ctx->el1_esr;
++    trace->fault_elr = ctx->guarded ? ctx->gl1_elr : ctx->el1_elr;
++    trace->fault_far = ctx->guarded ? ctx->gl1_far : ctx->el1_far;
++    trace->fault_spsr = ctx->guarded ? ctx->gl1_spsr : ctx->el1_spsr;
++    trace->fault_mpidr = ctx->mpidr;
++    __asm__ volatile("dsb sy" ::: "memory");
++    trace->fault_magic = 0x574652314641554cULL; /* WFR1FAUL */
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    fb_warm_show_fault(ctx);
++    warm_debug_stage(WARM_STAGE_ERR_EXCEPTION, WARM_COLOR_RED, 64);
++    while (1)
++        sysop("wfi");
++}
++
++/*
++ * Deliberately keep the first proven post-chainload recorder tiny.  The
++ * expanded dual-bank/SPRR/GXF capture and translation-restoration helpers
++ * remain linked for binary-layout stability, but the live exception path
++ * bypasses them and enters this 6fc1aad5-era ESR/ELR/FAR renderer directly.
++ */
++__attribute__((noreturn)) void warm_debug_exception_minimal(u64 esr, u64 elr, u64 far,
++                                                            u64 spsr, u64 mpidr)
++{
++    volatile struct warm_debug_trace *trace =
++        (volatile struct warm_debug_trace *)WARM_DEBUG_TRACE_PA;
++
++    if (warm_debug_fault_active)
++        while (1)
++            sysop("wfi");
++    warm_debug_fault_active = 1;
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    trace->fault_magic = 0;
++    trace->fault_esr = esr;
++    trace->fault_elr = elr;
++    trace->fault_far = far;
++    trace->fault_spsr = spsr;
++    trace->fault_mpidr = mpidr;
++    __asm__ volatile("dsb sy" ::: "memory");
++    trace->fault_magic = 0x574652314641554cULL; /* WFR1FAUL */
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    fb_warm_show_fault_minimal(esr, elr, far);
++    warm_debug_stage(WARM_STAGE_ERR_EXCEPTION, WARM_COLOR_RED, 64);
++    while (1)
++        sysop("wfi");
++}
++
++void warm_debug_stage(u32 stage, u32 color, u32 rows)
++{
++    if (warm_debug_build_magic != 0x5741524d46523131ULL)
++        return;
++
++    u32 stop_stage = warm_debug_stop_latch.stop_stage;
++    if (warm_debug_stop_latch.magic == 0x5746524c41544348ULL &&
++        warm_debug_stop_latch.entry && stop_stage == stage &&
++        warm_debug_stop_latch.stop_stage_inverse == ~stop_stage) {
++        void (*latch)(void) =
++            (void (*)(void))(uintptr_t)warm_debug_stop_latch.entry;
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++        latch();
++        while (1)
++            sysop("wfi");
++    }
++
++    warm_debug_last_stage = stage;
++    warm_debug_stage_history[warm_debug_stage_count++ & 63] = stage;
++    warm_debug_trace_stage(stage);
++
++    /* Once bank 0 is the native console, the direct log/fault UI is the
++     * durable recorder.  Keep recording stages in DRAM, but do not let the
++     * old color bands overwrite the console on every proxy iteration. */
++    if (fb_warm_console_live())
++        return;
++
++    u64 base = (u64)cur_boot_args.video.base;
++    u64 stride = (u64)cur_boot_args.video.stride;
++    u32 width = cur_boot_args.video.width;
++    if (!base || !stride || !width)
++        return;
++
++    rows = min(rows, 64u);
++    u32 words_per_row = stride / sizeof(u32);
++    u32 marker_width = max(width / 8u, 1u);
++
++    /* The loader reserves the first 1 MiB of canvas bank 2 for markers.
++     * The trampoline-resident stop latch itself occupies the first 16 KiB
++     * page of bank 2.  Earlier source stages must never paint that page or a
++     * later stop-stage branch lands in color data instead of instructions.
++     * Paint the rest of all three banks so the active iOS scanout is covered;
++     * bootargs, ADT, m1n1, heap and trace all begin beyond this stripe. */
++    for (u32 bank = 0; bank < 3; bank++) {
++        volatile u32 *fb = (volatile u32 *)(base + bank * WARM_DEBUG_FB_BANK_SIZE);
++        u32 preserve_words = bank == 2 ? 0x4000u / sizeof(u32) : 0;
++        for (u32 y = 0; y < rows; y++) {
++            for (u32 x = 0; x < width; x++) {
++                u32 index = y * words_per_row + x;
++                if (index >= preserve_words)
++                    fb[index] = color;
++            }
++        }
++
++        /* Eight black/white cells encode the stage number, LSB first. */
++        for (u32 bit = 0; bit < 8; bit++) {
++            u32 marker = (stage & BIT(bit)) ? 0xffffffffu : 0xff000000u;
++            for (u32 y = 0; y < min(rows, 8u); y++)
++                for (u32 x = bit * marker_width;
++                     x < min((bit + 1) * marker_width, width); x++) {
++                    u32 index = y * words_per_row + x;
++                    if (index >= preserve_words)
++                        fb[index] = marker;
++                }
++        }
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++#endif
++
+ void get_device_info(void)
+ {
+     const char *model = (const char *)adt_getprop(adt, 0, "model", NULL);
+@@ -128,7 +351,7 @@ void run_actions(void)
+     printf("No valid payload found\n");
+ 
+ #ifndef BRINGUP
+-    if (!usb_up) {
++    if (!usb_up && !m1n1_usb_early_up) {
+         usb_init();
+         usb_iodev_init();
+     }
+@@ -139,8 +362,371 @@ void run_actions(void)
+     uartproxy_run(NULL);
+ }
+ 
++#ifdef WARM_ENTRY
++static int warm_roundtrip_probe_kind(const void *entry)
++{
++    u64 pa = (u64)entry;
++    u64 ram_start = cur_boot_args.phys_base;
++    u64 ram_end = ram_start + mem_size_actual;
++    if (mem_size_actual < 0x38 || ram_end < ram_start || pa < ram_start ||
++        pa > ram_end - 0x38)
++        return 0;
++    if (*(const volatile u64 *)(pa + 0x20) != WARM_ROUNDTRIP_IMAGE_MAGIC)
++        return 0;
++    if (*(const volatile u64 *)(pa + 0x28) == WARM_ROUNDTRIP_LOCAL_MAGIC) {
++        u64 control = *(const volatile u64 *)(pa + 0x30);
++        if (control == WARM_ROUNDTRIP_NO_MMU_MAGIC)
++            return 3;
++        if (control == WARM_ROUNDTRIP_SCTLR_MAGIC)
++            return 4;
++        return 2;
++    }
++    return 1;
++}
++
++static void warm_debug_prechain_state(void)
++{
++    u64 sprr = mrs(SYS_IMP_APL_SPRR_CONFIG_EL1);
++    u64 gxf_config = 0;
++    u64 gxf_status = 0;
++    if (sprr & SPRR_CONFIG_EN) {
++        gxf_config = mrs(SYS_IMP_APL_GXF_CONFIG_EL1);
++        gxf_status = mrs(SYS_IMP_APL_GXF_STATUS_EL1);
++    }
++    printf("WARM PRECHAIN: cpu=%#lx spsel=%#lx daif=%#lx vbar=%#lx tpidr=%#lx "
++           "sprr=%#lx gxf=%#lx status=%#lx\n",
++           mrs(MPIDR_EL1), mrs(SPSel), mrs(DAIF), mrs(VBAR_EL1), mrs(TPIDR_EL1),
++           sprr, gxf_config, gxf_status);
++}
++
++/* Dedicated m1n1-owned breadcrumb for the real Linux handoff.  It remains
++ * addressable through the same position-relative code/data relationship
++ * before and after translation is disabled. */
++volatile u32 warm_chainload_stage;
++
++/* Force the store inline so no new call exists between shutdown helpers. */
++__attribute__((always_inline)) static inline void warm_chainload_breadcrumb(u32 stage)
++{
++    warm_chainload_stage = stage;
++    sysop("dsb sy");
++}
++
++static void warm_proxy_run_or_chainload(void)
++{
++    int ret = uartproxy_run(NULL);
++
++    if (ret <= 0 || !next_stage.entry)
++        return;
++
++    int roundtrip = warm_roundtrip_probe_kind(next_stage.entry);
++
++    /* The no-MMU control is intentionally silent and precedes every state
++     * snapshot or console operation.  uartproxy_run() has already drained
++     * the P_KBOOT_BOOT reply.  Do exactly one local call, clear the pending
++     * chainload, and return to the outer loop so the host's next NOP is the
++     * sole proof of success.  In particular, do not call
++     * iodev_console_flush(): a console transfer here can deadlock the shared
++     * CDC stream before the next proxy request is consumed. */
++    if (roundtrip == 3) {
++        warm_roundtrip_no_mmu_result = warm_debug_get_sctlr();
++        next_stage.entry = NULL;
++        return;
++    }
++
++    /* P_KBOOT_BOOT deliberately ends the proxy session only after its reply
++     * has drained.  The warm build never enters the normal cold-init tail,
++     * so perform the minimal shutdown and physical chainload here. */
++    printf("WARM: proxy requested chainload to %p\n", next_stage.entry);
++    warm_chainload_breadcrumb(0x100); /* proxy committed to real chainload */
++
++    if (roundtrip) {
++        /* Only a diagnostic probe returns to m1n1.  Keep its restore snapshot
++         * entirely off the real Linux path: the warm monitor may trap one of
++         * these inherited translation-register reads, and Linux never needs
++         * this state restored. */
++        warm_roundtrip_state.sctlr = mrs(SCTLR_EL1);
++        warm_roundtrip_state.tcr = mrs(TCR_EL1);
++        warm_roundtrip_state.mair = mrs(MAIR_EL1);
++        warm_roundtrip_state.ttbr0 = mrs(TTBR0_EL1);
++        warm_roundtrip_state.ttbr1 = mrs(TTBR1_EL1);
++        warm_roundtrip_state.cpacr = mrs(CPACR_EL1);
++        sysop("dsb sy");
++        u64 restore_sctlr = warm_roundtrip_state.sctlr;
++
++        /* The proxy has already flushed the KBOOT_BOOT reply.  Keep the
++         * configured DWC2 gadget and its allocations alive; the controller's
++         * physical DMA remains valid while CPU translation is briefly off.
++         * Kinds 2--4 call m1n1's proven local SCTLR read-and-return.  Kind 3
++         * is handled by the silent early control above; kind 4 restores only
++         * SCTLR.  These isolate cache shutdown and protected writes. */
++        generic_func *probe = roundtrip >= 2 ? (generic_func *)warm_debug_get_sctlr : next_stage.entry;
++        const char *kind = roundtrip == 4 ? "local-sctlr" :
++                           roundtrip == 2 ? "local-full" : "external";
++        printf("WARM: %s roundtrip marker accepted; preserving live USB\n", kind);
++        iodev_console_flush();
++        mmu_disable();
++        probe(next_stage.args[0], next_stage.args[1], next_stage.args[2], next_stage.args[3],
++              next_stage.args[4]);
++        if (roundtrip == 4) {
++            msr(SCTLR_EL1, restore_sctlr);
++            sysop("isb");
++        } else {
++            warm_roundtrip_restore(&warm_roundtrip_state);
++        }
++        next_stage.entry = NULL;
++        printf("WARM: roundtrip returned; live USB preserved\n");
++        return;
++    }
++
++    warm_chainload_breadcrumb(0x101); /* real handoff selected */
++    /* Do not read Apple implementation-defined SPRR/GXF registers here.
++     * A9 raises an undefined-instruction exception on the SPRR_CONFIG_EL1
++     * MRS.  These values were diagnostic-only and Linux does not need them. */
++    warm_chainload_breadcrumb(0x102); /* diagnostic-only sysregs skipped */
++    printf("WARM: vectoring after USB/MMU shutdown\n");
++    warm_chainload_breadcrumb(0x103); /* final formatted output completed */
++    exception_shutdown();
++    warm_chainload_breadcrumb(0x104); /* exception shutdown returned */
++    usb_iodev_shutdown();
++    warm_chainload_breadcrumb(0x105); /* USB shutdown returned */
++    mmu_disable();
++    warm_chainload_breadcrumb(0x106); /* MMU/cache disable returned */
++
++    next_stage.entry(next_stage.args[0], next_stage.args[1], next_stage.args[2],
++                     next_stage.args[3], next_stage.args[4]);
++
++    /* A real Linux kernel never returns.  Diagnostic Image-shaped probes do:
++     * only a marked probe may use the live-USB return path above. */
++    warm_chainload_breadcrumb(0x107); /* unexpected next-stage return */
++    warm_roundtrip_restore(&warm_roundtrip_state);
++    panic("WARM: unmarked next stage returned\n");
++}
++#endif
++
++#ifdef WARM_ENTRY
++#define WARM_RESTORE_RECORD_OFF 0x00003200ULL
++#define WARM_RESTORE_RECORD_PA 0x87e15f200ULL
++#define WARM_RESTORE_MAGIC 0x313052545345524dULL /* MRESTR01 */
++#define WARM_RESTORE_VERSION 1u
++#define WARM_RESTORE_MAX_ENTRIES 8u
++#define WARM_RESTORE_ENTRY_SIZE 80u
++#define WARM_RESTORE_CHECKSUM_SALT 0x525354524b505030ULL
++
++struct warm_restore_entry {
++    u64 pa;
++    u32 length;
++    u32 reserved;
++    u8 original[64];
++};
++
++struct warm_restore_record {
++    u64 magic;
++    u64 magic_inverse;
++    u32 version;
++    u32 count;
++    u64 checksum;
++    u64 checksum_inverse;
++    struct warm_restore_entry entries[WARM_RESTORE_MAX_ENTRIES];
++};
++
++_Static_assert(sizeof(struct warm_restore_entry) == WARM_RESTORE_ENTRY_SIZE,
++               "restore entry ABI changed");
++_Static_assert(sizeof(struct warm_restore_record) == 680,
++               "restore record ABI changed");
++
++/* Check the entire record and all physical ranges before changing XNU memory. */
++static bool warm_restore_record_valid(const struct warm_restore_record *record)
++{
++    if (record->magic != WARM_RESTORE_MAGIC ||
++        record->magic_inverse != ~WARM_RESTORE_MAGIC ||
++        record->version != WARM_RESTORE_VERSION ||
++        !record->count || record->count > WARM_RESTORE_MAX_ENTRIES ||
++        record->checksum_inverse != ~record->checksum)
++        return false;
++    u64 base = cur_boot_args.phys_base;
++    u64 size = cur_boot_args.mem_size;
++    if (base != 0x800000000ULL || !size || base + size < base)
++        return false;
++    for (u32 i = 0; i < WARM_RESTORE_MAX_ENTRIES; i++) {
++        const struct warm_restore_entry *entry = &record->entries[i];
++        if (i >= record->count) {
++            const u8 *bytes = (const u8 *)entry;
++            for (u32 j = 0; j < sizeof(*entry); j++)
++                if (bytes[j])
++                    return false;
++            continue;
++        }
++        if (!entry->length || entry->length > 64 || entry->reserved ||
++            entry->pa < base || entry->pa - base > size ||
++            entry->length > size - (entry->pa - base) ||
++            (entry->pa & 0x3fff) + entry->length > 0x4000)
++            return false;
++        for (u32 j = entry->length; j < sizeof(entry->original); j++)
++            if (entry->original[j])
++                return false;
++    }
++    u64 checksum = WARM_RESTORE_CHECKSUM_SALT;
++    const u64 *qwords = (const u64 *)record;
++    for (u32 i = 0; i < 3; i++)
++        checksum ^= qwords[i];
++    qwords = (const u64 *)record->entries;
++    for (u32 i = 0; i < sizeof(record->entries) / 8u; i++)
++        checksum ^= qwords[i];
++    return checksum == record->checksum;
++}
++
++/* Restore and verify the loader's temporary XNU patches once MMU is active. */
++static void warm_restore_loader_sites(void)
++{
++    struct warm_restore_record *record = (void *)(uintptr_t)WARM_RESTORE_RECORD_PA;
++    if (!warm_restore_record_valid(record)) {
++        printf("WARM restore: missing or invalid record\n");
++        return;
++    }
++    for (u32 i = 0; i < record->count; i++) {
++        const struct warm_restore_entry *entry = &record->entries[i];
++        u8 *dst = (void *)(uintptr_t)entry->pa;
++        u64 was = 0;
++        memcpy(&was, dst, min((size_t)entry->length, sizeof(was)));
++        memcpy(dst, entry->original, entry->length);
++        if (memcmp(dst, entry->original, entry->length)) {
++            printf("WARM restore: pa=%#lx len=%u readback failed\n",
++                   entry->pa, entry->length);
++            return;
++        }
++        dc_cvac_range(dst, entry->length);
++        printf("WARM restore: pa=%#lx len=%u was=%016lx ok\n",
++               entry->pa, entry->length, was);
++    }
++    sysop("dsb sy");
++    record->magic = 0;
++    dc_cvac_range(record, sizeof(*record));
++    printf("WARM restore: %u entries restored\n", record->count);
++}
++#endif
++
+ void m1n1_main(void)
+ {
++#ifdef WARM_ENTRY
++    /* KJump flight recorder.  Interrupts stay masked and every stage updates
++     * a visible barcode before continuing.  This path deliberately performs
++     * only the minimum initialization needed by the A7--A11 DWC2 gadget. */
++    warm_debug_stage(WARM_STAGE_MAIN, WARM_COLOR_BLUE, 64);
++
++    heapblock_init();
++    heapblock_set_limit((void *)(cur_boot_args.top_of_kernel_data + WARM_DEBUG_HEAP_SIZE));
++    warm_debug_stage(WARM_STAGE_HEAP_READY, WARM_COLOR_YELLOW, 64);
++
++    /* Opt-in only: an unpatched WARMSMP1 record returns immediately.  A
++     * successfully parked CPU1 is released only after its full secondary
++     * stack exists, and it must acknowledge the ordinary WFE spin table. */
++    bool warm_smp_cpu1 = smp_warm_release_cpu1();
++    printf("WARM SMP: adoption %s\n", warm_smp_cpu1 ? "ready" : "inactive");
++
++    /* CDC-first diagnostic: do not issue raw watchdog MMIO here.  GPU bringup
++     * proved that a generic/physical device access can wedge A9 even when the
++     * address is correct; kcall16 also skips its MMU-off WDT stores for this
++     * variant.  The still-armed ~60 s reset is an expected test deadline and
++     * is long enough to establish the DWC2 proxy. */
++    warm_debug_stage(WARM_STAGE_WDT_SKIPPED, WARM_COLOR_ORANGE, 64);
++
++    /* Match the proven cold ordering: build the normal-memory mappings and
++     * enable the CPU0 MMU/caches before any DWC2 DMA buffers are allocated.
++     * CPU1 deliberately remains MMU-off in the WFE spin-table pen. */
++    warm_debug_stage(WARM_STAGE_MMU_BEGIN, WARM_COLOR_INDIGO, 64);
++    u64 inherited_tcr = mrs(TCR_EL1);
++    u64 inherited_mair = mrs(MAIR_EL1);
++    if (!is_16k() || FIELD_GET(TCR_TG0, inherited_tcr) != TCR_TG0_16K ||
++        FIELD_GET(TCR_T0SZ, inherited_tcr) != 25) {
++        printf("WARM: unsupported inherited TCR_EL1=%#lx\n", inherited_tcr);
++        warm_debug_stage(WARM_STAGE_ERR_MMU_TCR, WARM_COLOR_RED, 64);
++        while (1)
++            sysop("wfi");
++    }
++    if (inherited_mair != 0x0c08044f00bb44ffULL) {
++        printf("WARM: unsupported inherited MAIR_EL1=%#lx\n", inherited_mair);
++        warm_debug_stage(WARM_STAGE_ERR_MMU_MAIR, WARM_COLOR_DARK_RED, 64);
++        while (1)
++            sysop("wfi");
++    }
++    printf("WARM: inherited TCR_EL1=%#lx MAIR_EL1=%#lx\n", inherited_tcr,
++           inherited_mair);
++    mcc_init();
++    size_t marker_size = (size_t)cur_boot_args.video.stride * 64;
++    mmu_init_warm(cur_boot_args.video.base, WARM_DEBUG_FB_BANK_SIZE, marker_size,
++                  WARM_DEBUG_TRACE_PA, sizeof(struct warm_debug_trace));
++    u64 warm_sctlr = warm_debug_get_sctlr();
++    printf("WARM: MMU ready, SCTLR_EL1=%#lx, CPU1=%s\n", warm_sctlr,
++           warm_smp_cpu1 ? "adopted" : "inactive");
++    warm_debug_stage(WARM_STAGE_MMU_READY, WARM_COLOR_SKY, 64);
++    warm_restore_loader_sites();
++
++    warm_debug_stage(WARM_STAGE_PMGR_BEGIN, WARM_COLOR_PURPLE, 64);
++    if (pmgr_init_warm() < 0) {
++        warm_debug_stage(WARM_STAGE_ERR_PMGR, WARM_COLOR_RED, 64);
++        while (1)
++            sysop("wfi");
++    }
++    warm_debug_stage(WARM_STAGE_PMGR_READY, WARM_COLOR_TEAL, 64);
++
++    warm_debug_stage(WARM_STAGE_USB_BEGIN, WARM_COLOR_VIOLET, 64);
++    usb_init();
++    if (!usb_is_ready()) {
++        /* usb.c/usb_dwc2.c leave the more specific failure stage visible. */
++        while (1)
++            sysop("wfi");
++    }
++    warm_debug_stage(WARM_STAGE_USB_READY, WARM_COLOR_MINT, 64);
++
++    /* XNU's retained ADBE pipe scans m1n1's bank-2 canvas.  Clone the live
++     * DART tables, redirect the scanout to bank 0, and use that bank directly
++     * as the console (ordinary fb_init() needs a 12 MiB shadow allocation). */
++    if (fb_init_warm_live()) {
++        fb_set_active(true);
++        printf("WARM: native framebuffer console online\n");
++    } else {
++        printf("WARM: retained framebuffer unavailable; USB proxy remains active\n");
++    }
++
++    /* The A7--A11 usb_complex_init() path already allocated and registered
++     * IODEV_USB0.  usb_iodev_init() is the DWC3 fallback and only performs
++     * redundant ADT probes before returning on these devices; avoid those
++     * warm-state lookups after DWC2 DMA is live. */
++    warm_debug_stage(WARM_STAGE_PROXY_POLL, WARM_COLOR_PINK, 64);
++    m1n1_usb_early_up = true;
++    u32 last_usb_state = 0;
++    for (int i = 0; i < WARM_PROXY_SECONDS * 100 * 6; i++) {
++        for (int j = 0; j < USB_IODEV_COUNT; j++) {
++            iodev_id_t iodev = IODEV_USB0 + j;
++            if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
++                continue;
++            usb_iodev_vuart_setup(iodev);
++            iodev_handle_events(iodev);
++            u32 usb_state = usb_iodev_debug_state(iodev);
++            if (usb_state != last_usb_state) {
++                last_usb_state = usb_state;
++                warm_debug_usb_state(usb_state);
++            }
++            if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
++                warm_debug_stage(WARM_STAGE_PROXY_CONNECTED, WARM_COLOR_GREEN, 64);
++                while (1) {
++                    warm_debug_stage(WARM_STAGE_UARTPROXY, WARM_COLOR_CYAN, 16);
++                    warm_proxy_run_or_chainload();
++                    mdelay(10);
++                }
++            }
++        }
++        mdelay(10);
++    }
++    /* no host connected within the expanded window: keep waiting in the
++     * proxy anyway — there is no fall-back path in this build. */
++    warm_debug_stage(WARM_STAGE_PROXY_HOLD, WARM_COLOR_MAGENTA, 64);
++    while (1) {
++        warm_proxy_run_or_chainload();
++        mdelay(10);
++    }
++#endif
++
+     printf("\n\nm1n1 %s\n", m1n1_version);
+     printf("Copyright The Asahi Linux Contributors\n");
+     printf("Licensed under the MIT license\n\n");
+diff --git a/src/memory.c b/src/memory.c
+index d350e91..8083ebd 100644
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -174,9 +174,36 @@ enum SPRR_val_t {
+ #define MAIR_ATTR_DEVICE_GRE     0x0cUL
+ 
+ static u64 *mmu_pt_L0;
++static bool mmu_warm_kpp;
++static u64 mmu_warm_cache_base;
++static size_t mmu_warm_cache_size;
++static volatile bool mmu_warm_va_sweep;
++
++static u8 mmu_attr_index(u8 index)
++{
++    if (!mmu_warm_kpp)
++        return index;
++
++    /* Preserve XNU's MAIR_EL1 exactly.  Its eight attributes are
++     * ff,44,bb,00,4f,04,08,0c, so only the descriptor indices differ
++     * from m1n1's compact cold layout. */
++    static const u8 xnu_index[] = {
++        [MAIR_IDX_NORMAL] = 0,
++        [MAIR_IDX_NORMAL_NC] = 1,
++        [MAIR_IDX_DEVICE_nGnRnE] = 3,
++        [MAIR_IDX_DEVICE_nGnRE] = 5,
++        [MAIR_IDX_DEVICE_nGRE] = 6,
++        [MAIR_IDX_DEVICE_GRE] = 7,
++    };
++    assert(index < ARRAY_SIZE(xnu_index));
++    return xnu_index[index];
++}
+ 
+ static u64 *mmu_pt_get_l1(u64 from)
+ {
++    if (mmu_warm_kpp)
++        return mmu_pt_L0;
++
+     u64 l0idx = from >> VADDR_L0_OFFSET_BITS;
+     assert(l0idx < ENTRIES_PER_L0_TABLE);
+     u64 l0d = mmu_pt_L0[l0idx];
+@@ -307,6 +334,10 @@ static void mmu_pt_map_l3(u64 from, u64 to, u64 size)
+ 
+ int mmu_map(u64 from, u64 to, u64 size)
+ {
++    /* T0SZ=25 exposes exactly the low 39-bit TTBR0 address space.  Refuse
++     * an accidental high alias instead of wrapping its L1 index. */
++    if (mmu_warm_kpp && (from >= BIT(39) || size > BIT(39) - from))
++        return -1;
+     u64 chunk;
+     if (from & MASK(VADDR_L3_OFFSET_BITS) || size & MASK(VADDR_L3_OFFSET_BITS))
+         return -1;
+@@ -315,7 +346,7 @@ int mmu_map(u64 from, u64 to, u64 size)
+     u64 boundary_l2 = ALIGN_UP(from, MASK(VADDR_L2_OFFSET_BITS));
+     // CPU CTRR doesn't like L2 mappings crossing CTRR boundaries!
+     // Map everything below the m1n1 base as L3
+-    if (boundary_l2 >= ram_base && boundary_l2 < (u64)_base)
++    if (!mmu_warm_kpp && boundary_l2 >= ram_base && boundary_l2 < (u64)_base)
+         boundary_l2 = ALIGN_UP((u64)_base, MASK(VADDR_L2_OFFSET_BITS));
+ 
+     chunk = min(size, boundary_l2 - from);
+@@ -367,15 +398,30 @@ int mmu_map(u64 from, u64 to, u64 size)
+ 
+ static void mmu_init_pagetables(void)
+ {
++    mmu_warm_kpp = false;
+     mmu_pt_L0 = memalign(PAGE_SIZE, sizeof(u64) * ENTRIES_PER_L0_TABLE);
+     memset64(mmu_pt_L0, 0, sizeof(u64) * ENTRIES_PER_L0_TABLE);
+     return;
+ }
+ 
++static void mmu_init_pagetables_warm(void)
++{
++    mmu_warm_kpp = true;
++    mmu_pt_L0 = memalign(PAGE_SIZE, sizeof(u64) * ENTRIES_PER_L1_TABLE);
++    memset64(mmu_pt_L0, 0, sizeof(u64) * ENTRIES_PER_L1_TABLE);
++}
++
+ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perms)
+ {
++    /* XNU's TTBR0 leaves are non-global.  The warm path retains XNU's
++     * TCR/ASID regime, so keep that property on every replacement TTBR0
++     * leaf.  The copied-root flight proved that the working executable
++     * leaf template is PA|0xe03; without PTE_NG m1n1 emitted PA|0x603. */
++    u64 warm_ttbr0_flags = mmu_warm_kpp ? PTE_NG : 0;
++
+     if (mmu_map(from,
+-                to | PTE_MAIR_IDX(attribute_index) | PTE_ACCESS | PTE_VALID | PTE_SH_OS | perms,
++                to | PTE_MAIR_IDX(mmu_attr_index(attribute_index)) | PTE_ACCESS | PTE_VALID |
++                    PTE_SH_OS | warm_ttbr0_flags | perms,
+                 size) < 0)
+         panic("Failed to add MMU mapping 0x%lx -> 0x%lx (0x%lx)\n", from, to, size);
+ 
+@@ -481,16 +527,23 @@ static void mmu_add_default_mappings(void)
+     mcc_unmap_carveouts();
+ 
+     /*
+-     * Remap m1n1 executable code as RX.
++     * Remap m1n1 executable code as RX on a cold boot.  The warm path
++     * deliberately preserves XNU's live A9 APRR/XPRR configuration, so
++     * m1n1's cold PERM_RX_EL0 encoding is not portable there.  Keep the
++     * all-zero AP/PXN/UXN permission index supplied by the full-RAM mapping;
++     * that exact index is proven executable at EL1 by the retained-XNU-root
++     * SCTLR.M control flight.
+      */
+-    mmu_add_mapping((u64)_base, (u64)_base, (u64)_rodata_end - (u64)_base, MAIR_IDX_NORMAL,
+-                    PERM_RX_EL0);
++    if (!mmu_warm_kpp)
++        mmu_add_mapping((u64)_base, (u64)_base, (u64)_rodata_end - (u64)_base,
++                        MAIR_IDX_NORMAL, PERM_RX_EL0);
+ 
+     /*
+      * Make guard page at the end of the main stack
+      */
+     mmu_rm_mapping((u64)_stack_top, PAGE_SIZE);
+ 
++    if (!mmu_warm_kpp) {
+     /*
+      * Create mapping for RAM from 0x88_0000_0000,
+      * read/writable/exec by EL0 (but not executable by EL1)
+@@ -517,6 +570,7 @@ static void mmu_add_default_mappings(void)
+     mmu_add_mapping(0xd000000000, 0x0000000000, 0x0800000000, MAIR_IDX_DEVICE_nGRE, PERM_RW_EL0);
+     mmu_add_mapping(0xe000000000, 0x0000000000, 0x0800000000, MAIR_IDX_DEVICE_nGnRnE, PERM_RW_EL0);
+     mmu_add_mapping(0xf000000000, 0x0000000000, 0x0800000000, MAIR_IDX_DEVICE_nGnRE, PERM_RW_EL0);
++    }
+ 
+     /*
+      * Handle pmap-ranges
+@@ -548,6 +602,34 @@ static void mmu_configure(void)
+     sysop("isb");
+ }
+ 
++static void mmu_configure_warm(void)
++{
++    u64 tcr = mrs(TCR_EL1);
++    u64 mair = mrs(MAIR_EL1);
++    u64 ttbr0_old = mrs(TTBR0_EL1);
++    u64 ttbr1_old = mrs(TTBR1_EL1);
++
++    /* iOS 16 on this S8000 uses a 39-bit, 16 KiB TTBR0 regime.  Preserve
++     * TCR, MAIR and TTBR1 bit-for-bit: Watchtower owns the live kernel
++     * regime and m1n1 needs only low identity addresses. */
++    if (!is_16k() || FIELD_GET(TCR_TG0, tcr) != TCR_TG0_16K ||
++        FIELD_GET(TCR_T0SZ, tcr) != 25)
++        panic("MMU: unsupported warm XNU TCR_EL1 %#lx\n", tcr);
++    if (mair != 0x0c08044f00bb44ffULL)
++        panic("MMU: unsupported warm XNU MAIR_EL1 %#lx\n", mair);
++
++    u64 ttbr0_new = (ttbr0_old & (TTBR_ASID | TTBR_CNP)) |
++                    ((u64)mmu_pt_L0 & TTBR_BADDR);
++    printf("MMU: warm TTBR0 %#lx -> %#lx; preserving TTBR1 %#lx\n", ttbr0_old, ttbr0_new,
++           ttbr1_old);
++    sysop("dsb sy");
++    msr(TTBR0_EL1, ttbr0_new);
++    sysop("isb");
++    sysop("tlbi vmalle1");
++    sysop("dsb sy");
++    sysop("isb");
++}
++
+ static void mmu_init_sprr(void)
+ {
+     msr_sync(SYS_IMP_APL_SPRR_CONFIG_EL1, 1);
+@@ -556,6 +638,183 @@ static void mmu_init_sprr(void)
+     msr_sync(SYS_IMP_APL_SPRR_CONFIG_EL1, 0);
+ }
+ 
++static __attribute__((noinline)) void mmu_enable(bool warm)
++{
++    if (warm)
++        mmu_configure_warm();
++    else
++        mmu_configure();
++
++    if (!warm && cpu_features->mmu_sprr)
++        mmu_init_sprr();
++
++    if (supports_pan())
++        msr(PAN, 0);
++
++    if (warm) {
++        u64 inherited = read_sctlr();
++        u64 sctlr_m = inherited | SCTLR_M;
++        u64 sctlr_mc = sctlr_m | SCTLR_C;
++        u64 sctlr_mci = sctlr_mc | SCTLR_I;
++
++        if (!mmu_warm_cache_base || mmu_warm_cache_size < 0x400000 ||
++            (mmu_warm_cache_base & (CACHE_LINE_SIZE - 1)))
++            panic("MMU: warm cache transition range missing\n");
++
++        printf("MMU: staged warm SCTLR_EL1: %lx -> %lx -> %lx -> %lx\n", inherited,
++               sctlr_m, sctlr_mc, sctlr_mci);
++        sysop("dsb sy");
++        __asm__ volatile(
++            "msr sctlr_el1, %0\n\t"
++            "isb\n\t"
++            ".global warm_mmu_stage_m\n"
++            "warm_mmu_stage_m:\n\t"
++            "nop\n\t"
++            :
++            : "r"(sctlr_m)
++            : "memory");
++
++        /* MMU-off m1n1 has rewritten code, stack, heap and page tables in
++         * DRAM while XNU-origin cache lines may still be valid.  With M on
++         * and C off, discard those stale lines by VA before cached loads can
++         * observe them.  Never clean them: stale writeback could overwrite
++         * the new physical contents.  Invalidate I-cache after relocation as
++         * well, before its later enable. */
++        sysop("dsb sy");
++        sysop("ic iallu");
++        sysop("dsb sy");
++        sysop("isb");
++        __asm__ volatile(
++            ".global warm_mmu_stage_icache_ready\n"
++            "warm_mmu_stage_icache_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        /* The late-copy gateway already completed DC CIVAC over the staged
++         * target.  Invalidate the inherited XNU cache hierarchy by set/way
++         * before enabling C, avoiding translation and live-runtime aliases. */
++        dcsw_op_all(DCSW_OP_DCISW);
++        sysop("dsb sy");
++        sysop("isb");
++        __asm__ volatile(
++            ".global warm_mmu_stage_dcisw_ready\n"
++            "warm_mmu_stage_dcisw_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        if (mmu_warm_va_sweep) {
++        /* Keep independent witnesses around the first DC operation and the
++         * first page.  A9 can then distinguish an unsupported DC IVAC from
++         * a later bad mapping without another speculative fix. */
++        cacheop("dc ivac", mmu_warm_cache_base);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_line_ready\n"
++            "warm_mmu_stage_ivac_line_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + CACHE_LINE_SIZE),
++                      PAGE_SIZE - CACHE_LINE_SIZE);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_page_ready\n"
++            "warm_mmu_stage_ivac_page_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        /* Grow the proven range at meaningful boundaries instead of jumping
++         * from one page to the whole runtime. */
++        dc_ivac_range((void *)(mmu_warm_cache_base + PAGE_SIZE),
++                      0x10000 - PAGE_SIZE);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_64k_ready\n"
++            "warm_mmu_stage_ivac_64k_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x10000), 0x10000);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_128k_ready\n"
++            "warm_mmu_stage_ivac_128k_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x20000), 0x10000);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_192k_ready\n"
++            "warm_mmu_stage_ivac_192k_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x30000), 0x10000);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_256k_ready\n"
++            "warm_mmu_stage_ivac_256k_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x40000), 0x40000);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_512k_ready\n"
++            "warm_mmu_stage_ivac_512k_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x80000), 0x80000);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_1m_ready\n"
++            "warm_mmu_stage_ivac_1m_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x100000), 0x300000);
++        sysop("dsb sy");
++        __asm__ volatile(
++            ".global warm_mmu_stage_ivac_4m_ready\n"
++            "warm_mmu_stage_ivac_4m_ready:\n\t"
++            "nop\n\t"
++            ::: "memory");
++
++        dc_ivac_range((void *)(mmu_warm_cache_base + 0x400000),
++                      mmu_warm_cache_size - 0x400000);
++        sysop("dsb sy");
++        }
++
++        __asm__ volatile(
++            ".global warm_mmu_stage_cache_ready\n"
++            "warm_mmu_stage_cache_ready:\n\t"
++            "nop\n\t"
++            "msr sctlr_el1, %0\n\t"
++            "isb\n\t"
++            ".global warm_mmu_stage_c\n"
++            "warm_mmu_stage_c:\n\t"
++            "nop\n\t"
++            "msr sctlr_el1, %1\n\t"
++            "isb\n\t"
++            ".global warm_mmu_stage_i\n"
++            "warm_mmu_stage_i:\n\t"
++            "nop\n\t"
++            :
++            : "r"(sctlr_mc), "r"(sctlr_mci)
++            : "memory");
++        printf("MMU: running with warm MMU and caches enabled!\n");
++        return;
++    }
++
++    u64 sctlr = SCTLR_LSMAOE | SCTLR_nTLSMD | SCTLR_TSCXT | SCTLR_ITD |
++                SCTLR_I | SCTLR_C | SCTLR_M | SCTLR_SPAN;
++    printf("MMU: SCTLR_EL1: %lx -> %lx\n", mrs(SCTLR_EL1), sctlr);
++    write_sctlr(sctlr);
++    printf("MMU: running with MMU and caches enabled!\n");
++}
++
+ void mmu_init(void)
+ {
+     printf("MMU: Initializing...\n");
+@@ -567,22 +826,63 @@ void mmu_init(void)
+ 
+     mmu_init_pagetables();
+     mmu_add_default_mappings();
+-    mmu_configure();
+-    if (cpu_features->mmu_sprr)
+-        mmu_init_sprr();
++    mmu_enable(false);
++}
+ 
+-    // Enable EL0 memory access by EL1
+-    if (supports_pan())
+-        msr(PAN, 0);
++void mmu_init_warm(u64 fb_base, u64 fb_bank_size, size_t fb_marker_size, u64 trace_base,
++                   size_t trace_size)
++{
++    printf("MMU: Initializing warm CPU0 mappings...\n");
+ 
+-    // RES1 bits
+-    u64 sctlr = SCTLR_LSMAOE | SCTLR_nTLSMD | SCTLR_TSCXT | SCTLR_ITD;
+-    // Configure translation
+-    sctlr |= SCTLR_I | SCTLR_C | SCTLR_M | SCTLR_SPAN;
++    if (read_sctlr() & SCTLR_M)
++        panic("MMU: warm entry unexpectedly has translation enabled\n");
+ 
+-    printf("MMU: SCTLR_EL1: %lx -> %lx\n", mrs(SCTLR_EL1), sctlr);
+-    write_sctlr(sctlr);
+-    printf("MMU: running with MMU and caches enabled!\n");
++    mmu_init_pagetables_warm();
++    mmu_add_default_mappings();
++
++    if (fb_base && fb_bank_size && fb_marker_size) {
++        for (u32 bank = 0; bank < 3; bank++) {
++            /* Banks 0 and 1 are the live display buffers painted by the
++             * post-MMU latch, so map them completely Normal-NC before
++             * enabling caches. Bank 2 is the m1n1 canvas: keep only its
++             * visual/debug prefix NC so code, heap and payload stay WB. */
++            size_t nc_size = bank < 2 ? fb_bank_size : fb_marker_size;
++            u64 start = ALIGN_DOWN(fb_base + bank * fb_bank_size, PAGE_SIZE);
++            u64 end = ALIGN_UP(fb_base + bank * fb_bank_size + nc_size, PAGE_SIZE);
++            printf("MMU: warm display bank %u Normal-NC: %#lx..%#lx\n", bank, start, end);
++            mmu_add_mapping(start, start, end - start, MAIR_IDX_NORMAL_NC, PERM_RW);
++        }
++
++        /* The loader-resident trampoline and stop latch occupy the first
++         * 16 KiB of framebuffer bank 2.  warm_debug_stage deliberately never
++         * writes this page.  Restore the all-zero permission index used by
++         * the retained-XNU-root control so it remains executable under the
++         * inherited A9 APRR/XPRR configuration. */
++        u64 latch = ALIGN_DOWN(fb_base + 2 * fb_bank_size, PAGE_SIZE);
++        printf("MMU: warm latch page Normal-NC, inherited XPRR exec index: %#lx\n", latch);
++        mmu_add_mapping(latch, latch, PAGE_SIZE, MAIR_IDX_NORMAL_NC, PERM_RWX);
++    }
++
++    if (trace_base && trace_size) {
++        u64 start = ALIGN_DOWN(trace_base, PAGE_SIZE);
++        u64 end = ALIGN_UP(trace_base + trace_size, PAGE_SIZE);
++        printf("MMU: warm trace Normal-NC: %#lx..%#lx\n", start, end);
++        mmu_add_mapping(start, start, end - start, MAIR_IDX_NORMAL_NC, PERM_RW);
++    }
++
++    /* Only issue DC IVAC against the cacheable-WB portion of bank 2.  Its
++     * visual prefix and final trace page are explicitly Normal-NC and do not
++     * need cache maintenance. */
++    u64 canvas_base = fb_base + 2 * fb_bank_size;
++    u64 wb_start = ALIGN_UP(canvas_base + fb_marker_size, PAGE_SIZE);
++    u64 wb_end = trace_base ? ALIGN_DOWN(trace_base, PAGE_SIZE)
++                            : canvas_base + fb_bank_size;
++    if (wb_start >= wb_end || wb_end > canvas_base + fb_bank_size)
++        panic("MMU: invalid warm WB cache range %#lx..%#lx\n", wb_start, wb_end);
++    mmu_warm_cache_base = wb_start;
++    mmu_warm_cache_size = wb_end - wb_start;
++
++    mmu_enable(true);
+ }
+ 
+ static void mmu_secondary_setup(void)
+diff --git a/src/memory.h b/src/memory.h
+index 247a5d3..090323c 100644
+--- a/src/memory.h
++++ b/src/memory.h
+@@ -24,6 +24,7 @@
+ #define PTE_TABLE       1
+ #define PTE_PAGE        1
+ #define PTE_ACCESS      BIT(10)
++#define PTE_NG          BIT(11)
+ #define PTE_MAIR_IDX(i) ((i & 7) << 2)
+ #define PTE_PXN         BIT(53)
+ #define PTE_UXN         BIT(54)
+@@ -69,6 +70,8 @@ void dc_civac_range(void *addr, size_t length);
+ void dcsw_op_all(u64 op_type);
+ 
+ void mmu_init(void);
++void mmu_init_warm(u64 fb_base, u64 fb_bank_size, size_t fb_marker_size, u64 trace_base,
++                   size_t trace_size);
+ void mmu_init_secondary(int cpu);
+ void mmu_shutdown(void);
+ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perms);
+diff --git a/src/pmgr.c b/src/pmgr.c
+index 4119f8f..c0da068 100644
+--- a/src/pmgr.c
++++ b/src/pmgr.c
+@@ -378,7 +378,7 @@ int pmgr_power_on(int die, const char *name)
+     return pmgr_set_mode(addr, PMGR_PS_ACTIVE);
+ }
+ 
+-int pmgr_init(void)
++static int pmgr_init_common(bool cleanup_states)
+ {
+     int node = adt_path_offset(adt, "/arm-io");
+     if (node < 0) {
+@@ -411,15 +411,25 @@ int pmgr_init(void)
+     }
+ 
+     pmgr_devices_len /= sizeof(*pmgr_devices);
+-    pmgr_initialized = 1;
+ 
+-    printf("pmgr: Cleaning up device states...\n");
+-
+-    // detect whether u8 or u16 PMGR IDs are used by comparing the IDs of the
+-    // first 2 devices
++    /* Both the warm and cold paths need the correct device-ID format before
++     * any recursive power-domain lookup. */
+     if (pmgr_devices_len >= 2)
+         pmgr_u8id = pmgr_devices[0].id1 != pmgr_devices[1].id1;
+ 
++    pmgr_initialized = 1;
++
++    /* Warm KJump only needs the parsed device graph.  Recursively enabling
++     * the requested USB domains will enable their parents; scanning and
++     * repairing every unrelated live-iOS device is unnecessary and risky. */
++    if (!cleanup_states) {
++        printf("pmgr: warm parse-only init, %d devices on %u dies found.\n",
++               pmgr_devices_len, pmgr_dies);
++        return 0;
++    }
++
++    printf("pmgr: Cleaning up device states...\n");
++
+     for (u8 die = 0; die < pmgr_dies; ++die) {
+         for (size_t i = 0; i < pmgr_devices_len; ++i) {
+             const struct pmgr_device *device = &pmgr_devices[i];
+@@ -471,6 +481,45 @@ int pmgr_init(void)
+     return 0;
+ }
+ 
++int pmgr_init(void)
++{
++    return pmgr_init_common(true);
++}
++
++int pmgr_init_warm(void)
++{
++    return pmgr_init_common(false);
++}
++
++/* Read-only: raw PS register of one ADT clock/power-gate ID.  Used by the
++ * warm handoff to learn whether a block XNU may have quiesced is still
++ * clocked before any MMIO access to it.  Never writes PMGR state. */
++int pmgr_get_ps_raw(u32 id, u32 *raw)
++{
++    const struct pmgr_device *device;
++    u16 dev_id = FIELD_GET(PMGR_DEVICE_ID, id);
++    u8 die = FIELD_GET(PMGR_DIE_ID, id);
++
++    if (!pmgr_initialized || !dev_id || !raw)
++        return -1;
++    if (pmgr_find_device(dev_id, &device))
++        return -1;
++    if (device->flags & PMGR_FLAG_VIRTUAL)
++        return 1;
++
++    uintptr_t addr = pmgr_device_get_addr(die, device);
++    if (!addr)
++        return -1;
++
++    *raw = read32(addr);
++    return 0;
++}
++
++u8 pmgr_ps_actual(u32 raw)
++{
++    return FIELD_GET(PMGR_PS_ACTUAL, raw);
++}
++
+ u32 pmgr_get_feature(const char *name)
+ {
+     u32 val = 0;
+diff --git a/src/pmgr.h b/src/pmgr.h
+index ba2ca99..dcdd0bf 100644
+--- a/src/pmgr.h
++++ b/src/pmgr.h
+@@ -15,6 +15,7 @@
+ #define PMGR_PS_PWRGATE 0x0
+ 
+ int pmgr_init(void);
++int pmgr_init_warm(void);
+ 
+ int pmgr_power_enable(u32 id);
+ int pmgr_power_disable(u32 id);
+@@ -32,4 +33,8 @@ int pmgr_set_mode(uintptr_t addr, u8 target_mode);
+ 
+ u32 pmgr_get_feature(const char *name);
+ 
++/* Read-only PS register access (0: raw valid, 1: virtual device, <0: error). */
++int pmgr_get_ps_raw(u32 id, u32 *raw);
++u8 pmgr_ps_actual(u32 raw);
++
+ #endif
+diff --git a/src/proxy.c b/src/proxy.c
+index b238b9e..3e130d8 100644
+--- a/src/proxy.c
++++ b/src/proxy.c
+@@ -428,6 +428,12 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
+         case P_KBOOT_SET_UBOOT:
+             reply->retval = kboot_set_uboot((void *)request->args[0], (void *)request->args[1]);
+             break;
++#ifdef WARM_ENTRY
++        case P_KBOOT_CSTAR_K2:
++            reply->retval = kboot_cstar_k2_finalize(request->args[0], request->args[1],
++                                                    request->args[2], request->args[3]);
++            break;
++#endif
+ 
+         case P_PMGR_POWER_ENABLE:
+             reply->retval = pmgr_power_enable(request->args[0]);
+diff --git a/src/proxy.h b/src/proxy.h
+index 720891b..59feb58 100644
+--- a/src/proxy.h
++++ b/src/proxy.h
+@@ -105,6 +105,7 @@ typedef enum {
+     P_KBOOT_SET_INITRD,
+     P_KBOOT_PREPARE_DT,
+     P_KBOOT_SET_UBOOT,
++    P_KBOOT_CSTAR_K2, /* 0x705: C* K2 in-window FDT + /chosen contract */
+ 
+     P_PMGR_POWER_ENABLE = 0x800, // power/clock management ops
+     P_PMGR_POWER_DISABLE,
+diff --git a/src/smp.c b/src/smp.c
+index 83eadff..a2831d0 100644
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -11,6 +11,7 @@
+ #include "soc.h"
+ #include "string.h"
+ #include "types.h"
++#include "warm_smp.h"
+ #include "utils.h"
+ 
+ #define CPU_START_OFF_S5L8960X 0x30000
+@@ -49,11 +50,46 @@ static bool wfe_mode = false;
+ 
+ static int target_cpu;
+ static int cpu_nodes[MAX_CPUS];
+-static struct spin_table spin_table[MAX_CPUS];
++static struct spin_table spin_table[MAX_CPUS] __attribute__((aligned(64)));
+ static u64 pmgr_reg;
+ static u64 cpu_start_off;
+ 
++volatile struct warm_smp_config warm_smp_config = {
++    .magic = WARM_SMP_CONFIG_MAGIC,
++    .mailbox_pa = 0,
++    .mailbox_pa_inverse = ~0ULL,
++    .generation = 0,
++    .generation_inverse = ~0ULL,
++};
++
+ extern u8 _vectors_start[0];
++extern u8 _warm_secondary_start[0];
++
++static bool smp_program_rvbar(u64 impl)
++{
++    u64 before = read64(impl);
++
++    if (!cpu_features->apple_sysregs_unlocked &&
++        (before & RVBAR_ADDR) != (u64)_vectors_start) {
++        printf("Failed! \n    RVBAR (=0x%lx) is locked and differs from entry point (=0x%lx)\n",
++               before & RVBAR_ADDR, (u64)_vectors_start);
++        return false;
++    }
++
++    if (cpu_features->apple_sysregs_unlocked) {
++        write64(impl, (u64)_vectors_start);
++        sysop("dsb sy");
++    }
++
++    u64 after = read64(impl);
++    printf("SMP: RVBAR %p 0x%lx -> 0x%lx\n", (void *)impl, before, after);
++    if ((after & RVBAR_ADDR) != (u64)_vectors_start) {
++        printf("SMP: RVBAR readback failed\n");
++        return false;
++    }
++    return true;
++}
++
+ int boot_cpu_idx = -1;
+ u64 boot_cpu_mpidr = 0;
+ 
+@@ -74,7 +110,7 @@ void smp_secondary_entry(void)
+     me->flag = 1;
+     sysop("dmb sy");
+     u64 target;
+-    if (!cpu_features->fast_ipi)
++    if (!wfe_mode && !cpu_features->fast_ipi)
+         aic_write(AIC_IPI_MASK_SET, AIC_IPI_SELF); // we only use the "other" IPI
+ 
+     while (1) {
+@@ -105,6 +141,125 @@ void smp_secondary_entry(void)
+     }
+ }
+ 
++void smp_warm_secondary_entry(struct warm_smp_mailbox *mailbox)
++{
++    /* The warm core joins the same spin table protocol without replaying
++     * cold reset, console, AIC, PMGR or shared target_cpu state. CPU0 selected
++     * WFE mode before releasing us, but this loop deliberately uses WFE
++     * unconditionally so it never inherits an unowned interrupt path. */
++    struct spin_table *me = &spin_table[1];
++    msr(TPIDR_EL1, 1);
++
++    me->mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
++    sysop("dmb sy");
++    me->flag = 1;
++    sysop("dmb sy");
++
++    mailbox->observed_generation = mailbox->generation;
++    mailbox->observed_generation_inverse = ~mailbox->generation;
++    mailbox->observed_mpidr = me->mpidr;
++    mailbox->status = WARM_SMP_STATUS_M1N1;
++    mailbox->status_inverse = ~WARM_SMP_STATUS_M1N1;
++    mailbox->trace_sequence = 4;
++    sysop("dsb sy");
++    sysop("sev");
++
++    while (1) {
++        u64 target;
++        while (!(target = me->target)) {
++            sysop("wfe");
++            sysop("isb");
++        }
++        sysop("dmb sy");
++        me->flag++;
++        sysop("dmb sy");
++        me->retval = ((u64 (*)(u64, u64, u64, u64))target)(
++            me->args[0], me->args[1], me->args[2], me->args[3]);
++        sysop("dmb sy");
++        me->target = 0;
++        sysop("dmb sy");
++    }
++}
++
++bool smp_warm_release_cpu1(void)
++{
++#ifndef WARM_ENTRY
++    return false;
++#else
++    volatile struct warm_smp_config *cfg = &warm_smp_config;
++    if (cfg->magic != WARM_SMP_CONFIG_MAGIC || !cfg->mailbox_pa ||
++        cfg->mailbox_pa_inverse != ~cfg->mailbox_pa || !cfg->generation ||
++        cfg->generation_inverse != ~cfg->generation)
++        return false;
++
++    volatile struct warm_smp_mailbox *mailbox =
++        (volatile struct warm_smp_mailbox *)(uintptr_t)cfg->mailbox_pa;
++    if (mailbox->magic != WARM_SMP_MAILBOX_MAGIC ||
++        mailbox->magic_inverse != ~mailbox->magic ||
++        mailbox->version != WARM_SMP_MAILBOX_VERSION ||
++        mailbox->size != WARM_SMP_MAILBOX_SIZE ||
++        mailbox->generation != cfg->generation ||
++        mailbox->generation_inverse != ~cfg->generation ||
++        mailbox->pen_pa_inverse != ~mailbox->pen_pa ||
++        mailbox->flags_inverse != ~mailbox->flags ||
++        mailbox->flags != 0 ||
++        mailbox->status != WARM_SMP_STATUS_PARKED ||
++        mailbox->status_inverse != ~WARM_SMP_STATUS_PARKED ||
++        mailbox->observed_generation != cfg->generation ||
++        mailbox->observed_generation_inverse != ~cfg->generation ||
++        (mailbox->observed_mpidr & 0xff) != 1) {
++        printf("WARM SMP: parked mailbox validation failed\n");
++        return false;
++    }
++
++    u8 *stack = memalign(0x4000, SECONDARY_STACK_SIZE);
++    if (!stack) {
++        printf("WARM SMP: CPU1 stack allocation failed\n");
++        return false;
++    }
++    secondary_stacks[1] = stack;
++    u64 stack_top = (u64)stack + SECONDARY_STACK_SIZE;
++    u64 entry = (u64)_warm_secondary_start;
++    if (entry < mailbox->canvas_lo || entry >= mailbox->canvas_hi ||
++        stack_top <= mailbox->canvas_lo || stack_top > mailbox->canvas_hi ||
++        (entry & 3) || (stack_top & 0x3fff)) {
++        printf("WARM SMP: entry/stack escaped warm canvas\n");
++        return false;
++    }
++
++    mailbox->m1n1_entry = entry;
++    mailbox->m1n1_entry_inverse = ~entry;
++    mailbox->m1n1_stack = stack_top;
++    mailbox->m1n1_stack_inverse = ~stack_top;
++    mailbox->release_cookie = cfg->generation ^ 0x4350553152454c31ULL;
++    mailbox->release_cookie_inverse = ~mailbox->release_cookie;
++    mailbox->command_generation = cfg->generation;
++    mailbox->command_generation_inverse = ~cfg->generation;
++    mailbox->command = WARM_SMP_CMD_RELEASE;
++    mailbox->command_inverse = ~WARM_SMP_CMD_RELEASE;
++    sysop("dsb sy");
++    sysop("sev");
++
++    for (int i = 0; i < 10000; i++) {
++        u32 status = mailbox->status;
++        if (mailbox->status_inverse == ~status) {
++            if (status == WARM_SMP_STATUS_M1N1) {
++                printf("WARM SMP: CPU1 adopted into WFE spin table\n");
++                return true;
++            }
++            if (status == WARM_SMP_STATUS_ERROR) {
++                printf("WARM SMP: CPU1 pen error %u\n", mailbox->error);
++                return false;
++            }
++        }
++        udelay(100);
++    }
++    printf("WARM SMP: CPU1 adoption timed out (status=%#x)\n",
++           mailbox->status);
++    return false;
++#endif
++}
++
+ void smp_secondary_prep_el3(void)
+ {
+     msr(TPIDR_EL3, target_cpu);
+@@ -124,12 +279,6 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u64 impl, u
+     if (spin_table[index].flag)
+         return;
+ 
+-    if (!cpu_features->apple_sysregs_unlocked &&
+-        (read64(impl) & RVBAR_ADDR) != (u64)_vectors_start) {
+-        printf("Failed! \n    RVBAR (=0x%lx) is locked and differs from entry point (=0x%lx)\n",
+-               read64(impl) & RVBAR_ADDR, (u64)_vectors_start);
+-    }
+-
+     printf("Starting CPU %d (%d:%d:%d)... ", index, die, cluster, core);
+ 
+     memset(&spin_table[index], 0, sizeof(struct spin_table));
+@@ -149,9 +298,10 @@ static void smp_start_cpu(int index, int die, int cluster, int core, u64 impl, u
+ 
+     sysop("dsb sy");
+ 
+-    if (cpu_features->apple_sysregs_unlocked) {
+-        // This also clears RVBAR_LOCK, so that HV can set RVBAR later when the core is running
+-        write64(impl, (u64)_vectors_start);
++    /* This also clears RVBAR_LOCK on supported Apple cores. */
++    if (!smp_program_rvbar(impl)) {
++        printf("Failed!\n");
++        return;
+     }
+ 
+     cpu_start_base += die * PMGR_DIE_OFFSET;
+@@ -395,7 +545,8 @@ void smp_start_secondaries(void)
+                 continue;
+ 
+             // Unlocked, write _vectors_start into boot CPU's rvbar
+-            write64(iorvbar, (u64)_vectors_start);
++            if (!smp_program_rvbar(iorvbar))
++                printf("WARM SMP: boot CPU RVBAR validation failed\n");
+             sysop("dmb sy");
+ 
+             continue;
+@@ -448,6 +599,29 @@ void smp_send_ipi(int cpu)
+     }
+ }
+ 
++/* CPU0 becomes Normal-cacheable while the adopted A9 CPU1 deliberately
++ * remains MMU-off and accesses this table as Device memory.  Publish CPU0
++ * requests to PoC and invalidate before consuming CPU1 responses. */
++static void smp_warm_publish(struct spin_table *target)
++{
++#ifdef WARM_ENTRY
++    if (mmu_active()) {
++        dc_civac_range(target, sizeof(*target));
++        sysop("dsb sy");
++    }
++#endif
++}
++
++static void smp_warm_consume(struct spin_table *target)
++{
++#ifdef WARM_ENTRY
++    if (mmu_active()) {
++        dc_ivac_range(target, sizeof(*target));
++        sysop("dsb sy");
++    }
++#endif
++}
++
+ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
+ {
+     if (cpu >= MAX_CPUS)
+@@ -458,6 +632,7 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
+     if (cpu == boot_cpu_idx)
+         return;
+ 
++    smp_warm_consume(target);
+     u64 flag = target->flag;
+     target->args[0] = arg0;
+     target->args[1] = arg1;
+@@ -466,14 +641,17 @@ void smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3)
+     sysop("dmb sy");
+     target->target = (u64)func;
+     sysop("dsb sy");
++    smp_warm_publish(target);
+ 
+     if (wfe_mode)
+         sysop("sev");
+     else
+         smp_send_ipi(cpu);
+ 
+-    while (target->flag == flag)
++    do {
++        smp_warm_consume(target);
+         sysop("dmb sy");
++    } while (target->flag == flag);
+ }
+ 
+ u64 smp_wait(int cpu)
+@@ -483,20 +661,25 @@ u64 smp_wait(int cpu)
+ 
+     struct spin_table *target = &spin_table[cpu];
+ 
+-    while (target->target)
++    do {
++        smp_warm_consume(target);
+         sysop("dmb sy");
++    } while (target->target);
+ 
+     return target->retval;
+ }
+ 
+ void smp_set_wfe_mode(bool new_mode)
+ {
++    bool old_mode = wfe_mode;
+     wfe_mode = new_mode;
+     sysop("dsb sy");
+ 
+-    for (int cpu = 0; cpu < MAX_CPUS; cpu++)
+-        if (cpu != boot_cpu_idx && smp_is_alive(cpu))
+-            smp_send_ipi(cpu);
++    if (old_mode != new_mode) {
++        for (int cpu = 0; cpu < MAX_CPUS; cpu++)
++            if (cpu != boot_cpu_idx && smp_is_alive(cpu))
++                smp_send_ipi(cpu);
++    }
+ 
+     sysop("sev");
+ }
+@@ -506,6 +689,7 @@ bool smp_is_alive(int cpu)
+     if (cpu >= MAX_CPUS)
+         return false;
+ 
++    smp_warm_consume(&spin_table[cpu]);
+     return spin_table[cpu].flag;
+ }
+ 
+@@ -514,19 +698,20 @@ uint64_t smp_get_mpidr(int cpu)
+     if (cpu >= MAX_CPUS)
+         return 0;
+ 
++    smp_warm_consume(&spin_table[cpu]);
+     return spin_table[cpu].mpidr;
+ }
+ 
+ u64 smp_get_release_addr(int cpu)
+ {
+-    struct spin_table *target = &spin_table[cpu];
+-
+     if (cpu >= MAX_CPUS)
+         return 0;
+ 
++    struct spin_table *target = &spin_table[cpu];
+     target->args[0] = 0;
+     target->args[1] = 0;
+     target->args[2] = 0;
+     target->args[3] = 0;
++    smp_warm_publish(target);
+     return (u64)&target->target;
+ }
+diff --git a/src/smp.h b/src/smp.h
+index 0296978..d979c6f 100644
+--- a/src/smp.h
++++ b/src/smp.h
+@@ -6,6 +6,8 @@
+ #include "types.h"
+ #include "utils.h"
+ 
++struct warm_smp_mailbox;
++
+ #define MAX_CPUS     24
+ #define MAX_EL3_CPUS 4
+ 
+@@ -15,6 +17,8 @@ extern u8 *secondary_stacks_el3[MAX_EL3_CPUS];
+ 
+ void smp_secondary_entry(void);
+ void smp_secondary_prep_el3(void);
++void smp_warm_secondary_entry(struct warm_smp_mailbox *mailbox);
++bool smp_warm_release_cpu1(void);
+ 
+ void smp_start_secondaries(void);
+ void smp_stop_secondaries(bool deep_sleep);
+diff --git a/src/start.S b/src/start.S
+index aa11e18..0a6fd36 100644
+--- a/src/start.S
++++ b/src/start.S
+@@ -13,6 +13,7 @@
+ .extern _v_sp0_serr
+ .extern _reset_stack
+ .extern _cpu_reset_c
++.extern _warm_secondary_start_c
+ .extern wdt_reboot
+ 
+ .section .init, "ax"
+@@ -68,8 +69,20 @@ _start:
+     mov x19, x0
+ 
+     mov w0, 'm'
++#ifdef WARM_ENTRY
++    /* C* K2: the first call of the warm entry records XNU's inherited
++     * TTBR1/TCR/SCTLR/VBAR before anything in m1n1 can change them.  It
++     * replaces the first (no-op) debug_putc call one for one, so _start and
++     * debug_putc keep their loader-visible offsets. */
++    bl warm_cstar_capture
++#else
+     bl debug_putc
++#endif
+ 
++#ifdef WARM_ENTRY
++    msr spsel, #1
++    isb
++#endif
+     adrp x1, _stack_bot
+     mov sp, x1
+ 
+@@ -117,6 +130,21 @@ start_el3:
+     adr x7, _start_c
+     b el3_eret_to_el1
+ 
++.globl _warm_secondary_start
++.type _warm_secondary_start, @function
++_warm_secondary_start:
++    msr daifset, #0xf
++    msr spsel, #1
++    isb
++    mov sp, x1
++    adr x2, _vectors_start
++    msr vbar_el1, x2
++    isb
++    bl _warm_secondary_start_c
++1:
++    wfe
++    b 1b
++
+ .globl exc_unk
+ .type exc_unk, @function
+ exc_unk:
+@@ -193,9 +221,124 @@ el3_eret_to_el1:
+ 
+     eret
+ 
++#ifdef WARM_ENTRY
++.extern warm_roundtrip_state
++.extern warm_fault_context_saved
++.extern warm_debug_exception_restored
++
++.globl warm_roundtrip_restore
++.type warm_roundtrip_restore, @function
++warm_roundtrip_restore:
++    /* Called with SCTLR.M/C/I clear and x0 pointing at a cache-clean record:
++     *   +00 SCTLR, +08 TCR, +10 MAIR, +18 TTBR0, +20 TTBR1, +28 CPACR.
++     * Do not touch SP or call C until translation and caches are restored. */
++    ldp x1, x2, [x0, #0]
++    ldp x3, x4, [x0, #16]
++    ldp x5, x6, [x0, #32]
++    dsb sy
++    msr ttbr1_el1, x5
++    msr ttbr0_el1, x4
++    msr tcr_el1, x2
++    msr mair_el1, x3
++    msr cpacr_el1, x6
++    isb
++    tlbi vmalle1
++    dsb sy
++    isb
++    msr sctlr_el1, x1
++    isb
++    ret
++.size warm_roundtrip_restore, . - warm_roundtrip_restore
++
++.globl warm_fault_restore
++.type warm_fault_restore, @function
++warm_fault_restore:
++    /* x0 points at the stack-only capture built by warm_capture_exception.
++     * Do not call C, use a compiler-managed stack, or touch globals until
++     * the exact pre-chain m1n1 translation regime has been restored. */
++    msr daifset, #0xf
++    mov x19, x0
++    mrs x20, sctlr_el1
++
++    /* If Linux enabled D-cache before faulting, make the complete 184-byte
++     * context physical-DRAM-resident before translation is removed. */
++    tbz x20, #2, 2f
++    bic x1, x19, #0x3f
++    add x2, x19, #184
++    add x2, x2, #63
++    bic x2, x2, #0x3f
++1:
++    dc cvac, x1
++    add x1, x1, #64
++    cmp x1, x2
++    b.lo 1b
++2:
++    dsb sy
++
++    /* Cross the regime boundary entirely in assembly.  From this write
++     * through warm_roundtrip_restore's final SCTLR write there must be no
++     * SP access and no C call. */
++    bic x20, x20, #(1 << 0)
++    bic x20, x20, #(1 << 2)
++    bic x20, x20, #(1 << 12)
++    msr sctlr_el1, x20
++    isb
++
++    /* Copy the captured physical record into a stable m1n1-owned buffer
++     * while translation and caches are off.  Clear any old cache aliases
++     * for the three destination lines before writing them. */
++    adrp x21, warm_fault_context_saved
++    add x21, x21, :lo12:warm_fault_context_saved
++    dc civac, x21
++    add x1, x21, #64
++    dc civac, x1
++    add x1, x21, #128
++    dc civac, x1
++    dsb sy
++
++    mov x1, x19
++    mov x2, x21
++    mov x3, #11
++3:
++    ldp x4, x5, [x1], #16
++    stp x4, x5, [x2], #16
++    subs x3, x3, #1
++    b.ne 3b
++    ldr x4, [x1]
++    str x4, [x2]
++    dsb sy
++
++    /* warm_roundtrip_state was cleaned by the pre-chain mmu_disable().
++     * The restore helper is stack-free and writes SCTLR last. */
++    adrp x0, warm_roundtrip_state
++    add x0, x0, :lo12:warm_roundtrip_state
++    bl warm_roundtrip_restore
++
++    adr x0, _vectors_start
++    msr vbar_el1, x0
++    msr spsel, #1
++    isb
++    adrp x0, _stack_bot
++    mov sp, x0
++    adrp x0, warm_fault_context_saved
++    add x0, x0, :lo12:warm_fault_context_saved
++    b warm_debug_exception_restored
++.size warm_fault_restore, . - warm_fault_restore
++#endif
++
++#ifdef WARM_ENTRY
++    /* Loader contract: the iOS loader checks and patches debug_putc at this
++     * fixed image offset (MBOOTS_M1N1_DEBUG_PUTC_OFF).  The assembler fails
++     * here if the code above ever grows past it. */
++    .org 0xab8
++#endif
+ .globl debug_putc
+ .type debug_putc, @function
+ debug_putc:
++#ifdef WARM_ENTRY
++    /* A warm iOS handoff cannot assume that the boot UART is clocked. */
++    ret
++#else
+ #ifdef EARLY_UART_BASE
+     ldr x1, =EARLY_UART_BASE
+ 
+@@ -206,6 +349,7 @@ debug_putc:
+     str w0, [x1, UTXH]
+ #endif
+     ret
++#endif
+ 
+ .globl reboot
+ .type reboot, @function
+@@ -221,4 +365,29 @@ reboot:
+     bl wdt_reboot
+     b .
+ 
++#ifdef WARM_ENTRY
++.extern warm_cstar_entry
++
++.globl warm_cstar_capture
++.type warm_cstar_capture, @function
++warm_cstar_capture:
++    /* Leaf, stack-free, MMU and caches off.  Reads only; never CPACR_EL1.
++     * Record layout: +00 magic, +08 TTBR1, +10 TCR, +18 SCTLR, +20 VBAR,
++     * +28 captured, +30 XNU physBase, +38 XNU memSize. */
++    mrs x9, ttbr1_el1
++    mrs x10, tcr_el1
++    mrs x11, sctlr_el1
++    mrs x12, vbar_el1
++    adrp x13, warm_cstar_entry
++    add x13, x13, :lo12:warm_cstar_entry
++    stp x9, x10, [x13, #8]
++    stp x11, x12, [x13, #24]
++    mov x9, #1
++    str x9, [x13, #40]
++    ldp x14, x15, [x19, #16]
++    stp x14, x15, [x13, #48]
++    ret
++.size warm_cstar_capture, . - warm_cstar_capture
++#endif
++
+ .pool
+diff --git a/src/startup.c b/src/startup.c
+index 61afe16..b34d98b 100644
+--- a/src/startup.c
++++ b/src/startup.c
+@@ -10,6 +10,8 @@
+ #include "types.h"
+ #include "uart.h"
+ #include "utils.h"
++#include "warm_debug.h"
++#include "warm_smp.h"
+ #include "xnuboot.h"
+ 
+ u64 boot_args_addr;
+@@ -191,6 +193,54 @@ void _start_c(void *boot_args, void *base)
+     else
+         msr(TPIDR_EL1, cpu_id);
+ 
++#ifdef WARM_ENTRY
++    /* Populate chip_id/board_id/is_mac from the already-resident ADT.  The
++     * warm path skips the normal cold startup block that ordinarily does
++     * this, but SMP's SoC-specific PMGR offset selection still requires it. */
++    get_device_info();
++    /* kboot's pure FDT fixups consume the parsed firmware metadata.  Without
++     * this cold-start equivalent, dt_set_chosen() reaches strlen(NULL). */
++    if (firmware_init() < 0)
++        printf("WARM: firmware metadata incomplete; using safe fallbacks\n");
++    /* The loader constructs and validates an rv3 boot_args block.  Do not
++     * replay the cold diagnostic parser here: it performs additional ADT
++     * walks while all RAM still has MMU-off Device semantics. */
++    if (cur_boot_args.revision != 3 || !cur_boot_args.rv3.mem_size_actual)
++        while (1)
++            sysop("wfi");
++    boot_flags = cur_boot_args.rv3.boot_flags;
++    mem_size_actual = cur_boot_args.rv3.mem_size_actual;
++    /* Select the architectural feature table without replaying XNU's CPU
++     * chicken/sysreg programming.  Pick WFE before any secondary is started,
++     * so ordinary SMP bring-up never depends on the uninitialized AIC. */
++    init_cpu_features_only();
++    smp_set_wfe_mode(true);
++    warm_debug_stage(WARM_STAGE_START_C, WARM_COLOR_NAVY, 64);
++    if (cur_boot_args.video.base == 0) {
++        int fbn = adt_path_offset(adt, "/chosen/framebuffer");
++        if (fbn >= 0) {
++            u64 tbase = 0, tstride = 0;
++            u32 tdepth = 0, tw = 0, th = 0;
++            ADT_GETPROP(adt, fbn, "base", &tbase);
++            ADT_GETPROP(adt, fbn, "stride", &tstride);
++            ADT_GETPROP(adt, fbn, "depth", &tdepth);
++            ADT_GETPROP(adt, fbn, "width", &tw);
++            ADT_GETPROP(adt, fbn, "height", &th);
++            if (tbase && tstride) {
++                cur_boot_args.video.base = tbase;
++                cur_boot_args.video.stride = tstride;
++                cur_boot_args.video.depth = tdepth ? tdepth : 32;
++                cur_boot_args.video.width = tw;
++                cur_boot_args.video.height = th;
++                warm_debug_stage(WARM_STAGE_FB_RECOVERED, WARM_COLOR_AQUA, 64);
++            }
++        }
++    }
++    warm_debug_stage(WARM_STAGE_EXCEPTION_BEGIN, WARM_COLOR_BLUE, 64);
++    exception_initialize();
++    warm_debug_stage(WARM_STAGE_EXCEPTION_READY, WARM_COLOR_LIME, 64);
++    m1n1_main();
++#else
+     int ret = uart_init();
+     if (ret < 0) {
+         debug_putc('!');
+@@ -213,6 +263,7 @@ void _start_c(void *boot_args, void *base)
+ 
+     exception_initialize();
+     m1n1_main();
++#endif
+ }
+ 
+ /* Secondary SMP core boot */
+@@ -240,3 +291,11 @@ void _cpu_reset_c(void *stack)
+     else
+         m1n1_main();
+ }
++
++/* Entered physically by the XNU-side CPU1 holding pen.  CPU0 has already
++ * relocated m1n1, initialized the warm feature profile and allocated the
++ * normal secondary stack before publishing RELEASE. */
++void _warm_secondary_start_c(struct warm_smp_mailbox *mailbox)
++{
++    smp_warm_secondary_entry(mailbox);
++}
+diff --git a/src/usb.c b/src/usb.c
+index fce0d5d..26c35a8 100644
+--- a/src/usb.c
++++ b/src/usb.c
+@@ -18,6 +18,7 @@
+ #include "usb_types.h"
+ #include "utils.h"
+ #include "vsprintf.h"
++#include "warm_debug.h"
+ 
+ struct usb_drd_regs {
+     uintptr_t drd_regs;
+@@ -322,6 +323,7 @@ static int usb_init_i2c(const char *i2c_path)
+ int usb_complex_init(struct usb_complex_config *config)
+ {
+     usb_type = USB_TYPE_DWC2;
++    warm_debug_stage(WARM_STAGE_USB_COMPLEX, WARM_COLOR_INDIGO, 32);
+ 
+     // based on ADT's /arm-io/usb-complex usb_widget, we actually want to remap most stuff
+     // here since Linux can't do 64-bit EHCI
+@@ -356,11 +358,13 @@ int usb_complex_init(struct usb_complex_config *config)
+             break;
+         default:
+             printf("usb: Unsupported complex type!\n");
++            warm_debug_stage(WARM_STAGE_ERR_USB_TYPE, WARM_COLOR_DARK_RED, 64);
+             return -1;
+     }
+ 
+     write32(config->USB2Phy_Base + USBX_OTG_CFG0, config->cfg0_device);
+     write32(config->USB2Phy_Base + USBX_OTG_CFG1, config->cfg1_device);
++    warm_debug_stage(WARM_STAGE_USB_PHY_CONFIG, WARM_COLOR_SKY, 32);
+ 
+     set32(config->USB2Phy_Base + USBX_OTG_CTL, USBX_OTG_CTL_RESET);
+ 
+@@ -371,17 +375,24 @@ int usb_complex_init(struct usb_complex_config *config)
+     udelay(20);
+     clear32(config->USB2Phy_Base + USBX_OTG_SIG, USBX_OTG_SIG_VBUSDET_FORCE_EN);
+     udelay(1500);
++    warm_debug_stage(WARM_STAGE_USB_PHY_READY, WARM_COLOR_AQUA, 32);
+ 
+     dwc2_dev_t *opaque;
+     struct iodev *usb_iodev;
+ 
+     opaque = usb_dwc2_init(config->DWC2Base);
+-    if (!opaque)
++    if (!opaque) {
++        warm_debug_stage(WARM_STAGE_ERR_DWC2, WARM_COLOR_DARK_RED, 64);
+         return -1;
++    }
++    warm_debug_stage(WARM_STAGE_DWC2_READY, WARM_COLOR_MINT, 32);
+ 
+     usb_iodev = memalign(SPINLOCK_ALIGN, sizeof(*usb_iodev));
+-    if (!usb_iodev)
++    if (!usb_iodev) {
++        usb_dwc2_shutdown(opaque);
++        warm_debug_stage(WARM_STAGE_ERR_USB_IODEV, WARM_COLOR_RED, 64);
+         return -1;
++    }
+ 
+     usb_iodev->ops = &iodev_usb_dwc2_ops;
+     usb_iodev->opaque = opaque;
+@@ -393,6 +404,7 @@ int usb_complex_init(struct usb_complex_config *config)
+ 
+     usb_is_initialized = true;
+     set32(config->USB2Phy_Base + USBX_OTG_SIG, USBX_OTG_SIG_VBUSDET_FORCE_EN);
++    warm_debug_stage(WARM_STAGE_USB_REGISTERED, WARM_COLOR_GREEN, 32);
+ 
+     return 0;
+ }
+@@ -406,12 +418,15 @@ int usb_complex_init_adt(void)
+ 
+     usbComplex_offset = adt_path_offset_trace(adt, "/arm-io/usb-complex", usbComplex_path);
+ 
+-    if (usbComplex_offset < 0)
++    if (usbComplex_offset < 0) {
++        warm_debug_stage(WARM_STAGE_ERR_USB_ADT, WARM_COLOR_RED, 64);
+         return -1;
++    }
+ 
+     otgctl_offset = adt_path_offset_trace(adt, "/arm-io/otgphyctrl", otgphyctrl_path);
+     if (otgctl_offset < 0) {
+         printf("usb: No /arm-io/otgphyctrl node \n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_ADT, WARM_COLOR_RED, 64);
+         return -1;
+     }
+ 
+@@ -419,6 +434,7 @@ int usb_complex_init_adt(void)
+         u64 ctlsize, ctlbase;
+         if (adt_get_reg(adt, otgphyctrl_path, "reg", i, &ctlbase, &ctlsize) < 0) {
+             printf("usb: failed to get /arm-io/otgphyctrl reg\n");
++            warm_debug_stage(WARM_STAGE_ERR_USB_REGS, WARM_COLOR_DARK_RED, 64);
+             return -1;
+         }
+         if (ctlsize == 0x20) {
+@@ -429,21 +445,25 @@ int usb_complex_init_adt(void)
+ 
+     if (!USB2Phy_Base) {
+         printf("usb: failed to parse /arm-io/otgphyctrl reg\n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_REGS, WARM_COLOR_DARK_RED, 64);
+         return -1;
+     }
+ 
+     if (adt_get_reg(adt, usbComplex_path, "reg", 0, &USBComplexBase, NULL) < 0) {
+         printf("usb: Error getting USBComplexBase Reg\n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_REGS, WARM_COLOR_DARK_RED, 64);
+         return -1;
+     }
+ 
+     u32 cfg0, cfg1;
+     if (ADT_GETPROP(adt, otgctl_offset, "cfg0-device", &cfg0) < 0) {
+         printf("usb: Error getting CFG0 from otgctl \n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_CFG, WARM_COLOR_RED, 64);
+         return -1;
+     }
+     if (ADT_GETPROP(adt, otgctl_offset, "cfg1-device", &cfg1) < 0) {
+         printf("usb: Error getting CFG1 from otgctl \n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_CFG, WARM_COLOR_DARK_RED, 64);
+         return -1;
+     }
+ 
+@@ -460,18 +480,24 @@ int usb_complex_init_adt(void)
+         type = USBCOMPLEX_T8011;
+     } else {
+         printf("usb: unsupported USB complex type!\n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_TYPE, WARM_COLOR_DARK_RED, 64);
+         return -1;
+     }
++    warm_debug_stage(WARM_STAGE_USB_ADT_READY, WARM_COLOR_BLUE, 32);
+ 
+     if (pmgr_adt_power_enable_index("/arm-io/usb-complex", 0) < 0) {
+         printf("usb: could not enable /arm-io/usb-complex power domain 0\n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_PMGR0, WARM_COLOR_RED, 64);
+         return -1;
+     }
++    warm_debug_stage(WARM_STAGE_USB_PMGR0, WARM_COLOR_YELLOW, 32);
+ 
+     if (pmgr_adt_power_enable_index("/arm-io/usb-complex", 1) < 0) {
+         printf("usb: could not enable /arm-io/usb-complex power domain 1\n");
++        warm_debug_stage(WARM_STAGE_ERR_USB_PMGR1, WARM_COLOR_DARK_RED, 64);
+         return -1;
+     }
++    warm_debug_stage(WARM_STAGE_USB_PMGR1, WARM_COLOR_ORANGE, 32);
+ 
+     struct usb_complex_config config = {
+         .USBComplexBase = USBComplexBase,
+@@ -520,6 +546,11 @@ void usb_init(void)
+     usb_is_initialized = true;
+ }
+ 
++bool usb_is_ready(void)
++{
++    return usb_is_initialized;
++}
++
+ void usb_i2c_restore_irqs(const char *i2c_path, bool force)
+ {
+     char hpm_path[MAX_HPM_PATH_LEN];
+@@ -631,12 +662,15 @@ void usb_iodev_shutdown(void)
+         printf("USB%d: shutdown\n", i);
+         if (usb_type == USB_TYPE_DWC2) {
+             usb_dwc2_shutdown(usb_iodev->opaque);
++            free(usb_iodev);
++            usb_is_initialized = false;
+             return;
+         } else {
+             usb_dwc3_shutdown(usb_iodev->opaque);
+         }
+         free(usb_iodev);
+     }
++    usb_is_initialized = false;
+ }
+ 
+ void usb_iodev_vuart_setup(iodev_id_t iodev)
+@@ -648,3 +682,12 @@ void usb_iodev_vuart_setup(iodev_id_t iodev)
+         usb_type == USB_TYPE_DWC2 ? &iodev_usb_dwc2_sec_ops : &iodev_usb_dwc3_sec_ops;
+     iodev_usb_vuart.opaque = iodev_get_opaque(iodev);
+ }
++
++u32 usb_iodev_debug_state(iodev_id_t iodev)
++{
++    if (iodev < IODEV_USB0 || iodev >= IODEV_USB0 + USB_IODEV_COUNT)
++        return 0;
++    if (usb_type != USB_TYPE_DWC2)
++        return 0;
++    return usb_dwc2_debug_state(iodev_get_opaque(iodev));
++}
+diff --git a/src/usb.h b/src/usb.h
+index 28cb3ed..d1c44c1 100644
+--- a/src/usb.h
++++ b/src/usb.h
+@@ -12,9 +12,11 @@ extern usb_type_t usb_type;
+ dwc3_dev_t *usb_bringup(u32 idx);
+ 
+ void usb_init(void);
++bool usb_is_ready(void);
+ void usb_hpm_restore_irqs(bool force);
+ void usb_iodev_init(void);
+ void usb_iodev_shutdown(void);
+ void usb_iodev_vuart_setup(iodev_id_t iodev);
++u32 usb_iodev_debug_state(iodev_id_t iodev);
+ 
+ #endif
+diff --git a/src/usb_dwc2.c b/src/usb_dwc2.c
+index 9220d62..3365967 100644
+--- a/src/usb_dwc2.c
++++ b/src/usb_dwc2.c
+@@ -27,6 +27,7 @@
+ #include "usb_dwc2_regs.h"
+ #include "usb_types.h"
+ #include "utils.h"
++#include "warm_debug.h"
+ 
+ #define MAX_ENDPOINTS   8
+ #define CDC_BUFFER_SIZE SZ_1M
+@@ -147,6 +148,7 @@ typedef struct dwc2_dev {
+         u8 cdc_line_coding[7];
+     } pipe[CDC_ACM_PIPE_MAX];
+ 
++    u32 warm_debug_state;
+ } dwc2_dev_t;
+ 
+ u32 next_tx_fifo_addr = 0;
+@@ -648,6 +650,8 @@ static void usb_dwc2_ep0_handle_standard_device(dwc2_dev_t *dev,
+             // usb_debug_printf("handle USB_REQUEST_SET_ADDRESS, addr=%u, addr=%u\n",
+             // setup->set_address.address, setup->raw.wValue & 0x7f);
+             usb_set_address(dev, setup->set_address.address);
++            dev->warm_debug_state |= WARM_USB_ADDRESS;
++            warm_debug_stage(WARM_STAGE_USB_ADDRESS, WARM_COLOR_YELLOW, 8);
+             dev->ep0_state = USB_DWC2_EP0_STATE_DATA_SEND_STATUS;
+             // debug_printf("S");
+             break;
+@@ -674,6 +678,8 @@ static void usb_dwc2_ep0_handle_standard_device(dwc2_dev_t *dev,
+                         usb_dwc2_ep_activate(dev, dev->pipe[i].ep_in, DWC2_EP_TYPE_BULK, 512);
+                         usb_dwc2_ep_activate(dev, dev->pipe[i].ep_out, DWC2_EP_TYPE_BULK, 512);
+                     }
++                    dev->warm_debug_state |= WARM_USB_CONFIGURED;
++                    warm_debug_stage(WARM_STAGE_USB_CONFIGURED, WARM_COLOR_ORANGE, 8);
+                     dev->ep0_state = USB_DWC2_EP0_STATE_DATA_SEND_STATUS;
+                     break;
+                 default:
+@@ -837,6 +843,8 @@ static void usb_dwc2_ep0_handle_class(dwc2_dev_t *dev, const union usb_setup_pac
+                 dev->pipe[pipe].ready = false;
+                 usb_debug_printf("ACM device opened\n");
+                 dev->pipe[pipe].ready = true;
++                dev->warm_debug_state |= WARM_USB_DTR;
++                warm_debug_stage(WARM_STAGE_USB_DTR, WARM_COLOR_GREEN, 8);
+                 if (pipe == 1)
+                     usb_dwc2_cdc_start_bulk_out_xfer(dev, USB_LEP_CDC_BULK_OUT_2);
+                 else if (pipe == 0)
+@@ -1376,10 +1384,14 @@ void usb_dwc2_handle_interrupts(dwc2_dev_t *dev)
+                 val & SUPPORTED_GINST); // clear supported flags,set 1 to clear
+         gintsts = gintsts | val;        // current sts
+         if (gintsts & DWC2_GINTSTS_USBRst) {
++            dev->warm_debug_state |= WARM_USB_RESET;
++            warm_debug_stage(WARM_STAGE_USB_RESET, WARM_COLOR_CYAN, 8);
+             usb_dwc2_handle_usbrst(dev);
+         }
+         if ((gintsts & DWC2_GINTSTS_ENUMDone) &&
+             !(val & DWC2_GINTSTS_USBSuspend)) { // not in suspend state
++            dev->warm_debug_state |= WARM_USB_ENUM_DONE;
++            warm_debug_stage(WARM_STAGE_USB_ENUM, WARM_COLOR_BLUE, 8);
+             usb_dwc2_handle_event_connect_done(dev);
+         }
+         if (gintsts & (DWC2_GINTSTS_OEPInt | DWC2_GINTSTS_IEPInt)) {
+@@ -1401,15 +1413,19 @@ dwc2_dev_t *usb_dwc2_init(u64 regs)
+     /* version check */
+     u32 snpsid = read32(regs + DWC2_GSNPSID);
+     if ((snpsid & DWC2_GSNPSID_MASK) != 0x4f540000) {
++        warm_debug_stage(WARM_STAGE_ERR_DWC2_ID, WARM_COLOR_RED, 64);
+         usb_error_printf("No DWC2 core found at: 0x%lx: %08x\n", regs, snpsid);
+         return NULL;
+     }
++    warm_debug_stage(WARM_STAGE_DWC2_ID, WARM_COLOR_BLUE, 32);
+ 
+     uart_printf("usb-dwc2: Core version %04x\n", snpsid & 0xffff);
+ 
+     dwc2_dev_t *dev = calloc(1, sizeof(*dev));
+-    if (!dev)
++    if (!dev) {
++        warm_debug_stage(WARM_STAGE_ERR_DWC2_ALLOC, WARM_COLOR_RED, 64);
+         return NULL;
++    }
+ 
+     memset(dev, 0, sizeof(*dev));
+     for (int i = 0; i < CDC_ACM_PIPE_MAX; i++)
+@@ -1422,8 +1438,10 @@ dwc2_dev_t *usb_dwc2_init(u64 regs)
+ #endif
+ 
+     dev->dma_page_p = memalign(SZ_16K, max(DMA_BUFFER_SIZE * MAX_ENDPOINTS, SZ_16K));
+-    if (!dev->dma_page_p)
++    if (!dev->dma_page_p) {
++        warm_debug_stage(WARM_STAGE_ERR_DWC2_DMA, WARM_COLOR_DARK_RED, 64);
+         goto error;
++    }
+ 
+     memset(dev->dma_page_p, 0, max(DMA_BUFFER_SIZE * MAX_ENDPOINTS, SZ_16K));
+ 
+@@ -1454,13 +1472,15 @@ dwc2_dev_t *usb_dwc2_init(u64 regs)
+         if (!dev->pipe[i].device2host)
+             goto error;
+     }
++    warm_debug_stage(WARM_STAGE_DWC2_BUFFERS, WARM_COLOR_YELLOW, 32);
+ 
+     uint32_t hsphy_type = FIELD_GET(DWC2_GHWCFG2_HSPHYTYPE, read32(regs + DWC2_GHWCFG2));
+     uint32_t gusbcfg = read32(regs + DWC2_GUSBCFG);
+ 
+     switch (hsphy_type) {
+         case 0b00: /* No HS */
+-            return NULL;
++            warm_debug_stage(WARM_STAGE_ERR_DWC2_PHY, WARM_COLOR_RED, 64);
++            goto error;
+         case 0b01: /* UTMI+ */
+             if (gusbcfg & DWC2_GUSBCFG_PHYIF16) {
+                 gusbcfg = DWC2_GUSBCFG_PHYIF16 | FIELD_PREP(GUSBCFG_USBTRDTIM_MASK, 5);
+@@ -1475,7 +1495,27 @@ dwc2_dev_t *usb_dwc2_init(u64 regs)
+             break;
+     }
+ 
++    /* iOS may leave endpoints and DMA active.  Force a real disconnect and
++     * bounded core reset before programming the gadget from scratch. */
+     set32(regs + DWC2_DCTL, DWC2_DCTL_SftDisCon);
++    mdelay(10);
++    write32(regs + DWC2_GINTMSK, 0);
++    clear32(regs + DWC2_GAHBCFG, DWC2_GAHBCFG_DMA_EN);
++    __asm__ volatile("dsb sy" ::: "memory");
++
++    if (poll32(regs + DWC2_GRSTCTL, DWC2_GRSTCTL_AHBIDLE,
++               DWC2_GRSTCTL_AHBIDLE, 10000)) {
++        warm_debug_stage(WARM_STAGE_ERR_DWC2_AHB, WARM_COLOR_RED, 64);
++        goto error;
++    }
++    set32(regs + DWC2_GRSTCTL, DWC2_GRSTCTL_CSFTRST);
++    if (poll32(regs + DWC2_GRSTCTL, DWC2_GRSTCTL_CSFTRST, 0, 10000)) {
++        warm_debug_stage(WARM_STAGE_ERR_DWC2_RESET, WARM_COLOR_DARK_RED, 64);
++        goto error;
++    }
++    udelay(10);
++    warm_debug_stage(WARM_STAGE_DWC2_RESET, WARM_COLOR_ORANGE, 32);
++
+     write32(regs + DWC2_GAHBCFG, FIELD_PREP(DWC2_GAHBCFG_HBSTLEN_MASK, 7) | DWC2_GAHBCFG_DMA_EN);
+     write32(regs + DWC2_GUSBCFG, gusbcfg);
+     write32(regs + DWC2_DCFG, DCFG_NZ_STS_OUT_HSHK);
+@@ -1498,6 +1538,7 @@ dwc2_dev_t *usb_dwc2_init(u64 regs)
+         goto error;
+ 
+     dev->ep0_state = USB_DWC2_EP0_STATE_IDLE;
++    warm_debug_stage(WARM_STAGE_DWC2_ENDPOINTS, WARM_COLOR_LIME, 32);
+ 
+     usb_debug_printf("init() done, usb_dwc2_handle_events = %p\n", usb_dwc2_handle_events);
+ 
+@@ -1508,6 +1549,11 @@ error:
+     return NULL;
+ }
+ 
++u32 usb_dwc2_debug_state(dwc2_dev_t *dev)
++{
++    return dev ? dev->warm_debug_state : 0;
++}
++
+ void usb_dwc2_shutdown(dwc2_dev_t *dev)
+ {
+     for (int i = 0; i < CDC_ACM_PIPE_MAX; i++)
+diff --git a/src/usb_dwc2.h b/src/usb_dwc2.h
+index ad7d2c8..ea25d09 100644
+--- a/src/usb_dwc2.h
++++ b/src/usb_dwc2.h
+@@ -17,6 +17,7 @@ void usb_dwc2_handle_events(dwc2_dev_t *dev);
+ 
+ ssize_t usb_dwc2_can_read(dwc2_dev_t *dev, cdc_acm_pipe_id_t pipe);
+ bool usb_dwc2_can_write(dwc2_dev_t *dev, cdc_acm_pipe_id_t pipe);
++u32 usb_dwc2_debug_state(dwc2_dev_t *dev);
+ 
+ u8 usb_dwc2_getbyte(dwc2_dev_t *dev, cdc_acm_pipe_id_t pipe);
+ void usb_dwc2_putbyte(dwc2_dev_t *dev, cdc_acm_pipe_id_t pipe, u8 byte);
+diff --git a/src/usb_dwc2_regs.h b/src/usb_dwc2_regs.h
+index 5c11b73..986e302 100644
+--- a/src/usb_dwc2_regs.h
++++ b/src/usb_dwc2_regs.h
+@@ -35,6 +35,7 @@
+ 
+ #define DWC2_GRSTCTL         0x010
+ #define DWC2_GRSTCTL_CSFTRST BIT(0)
++#define DWC2_GRSTCTL_AHBIDLE BIT(31)
+ 
+ #define DWC2_GINTSTS            0x014
+ #define DWC2_GINTSTS_GOUTNakEff BIT(7)
+diff --git a/src/warm_debug.h b/src/warm_debug.h
+new file mode 100644
+index 0000000..4311c98
+--- /dev/null
++++ b/src/warm_debug.h
+@@ -0,0 +1,150 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef WARM_DEBUG_H
++#define WARM_DEBUG_H
++
++#include "../config.h"
++#include "types.h"
++
++#ifdef WARM_ENTRY
++
++#define WARM_DEBUG_FB_BANK_SIZE 0x00c00000ULL
++
++enum warm_debug_stage {
++    WARM_STAGE_START_C = 0x10,
++    WARM_STAGE_FB_RECOVERED = 0x11,
++    WARM_STAGE_EXCEPTION_BEGIN = 0x12,
++    WARM_STAGE_EXCEPTION_READY = 0x13,
++    WARM_STAGE_MAIN = 0x20,
++    WARM_STAGE_HEAP_READY = 0x21,
++    WARM_STAGE_WDT_SKIPPED = 0x22,
++    WARM_STAGE_MMU_BEGIN = 0x25,
++    WARM_STAGE_MMU_READY = 0x26,
++    WARM_STAGE_PMGR_BEGIN = 0x23,
++    WARM_STAGE_PMGR_READY = 0x24,
++    WARM_STAGE_USB_BEGIN = 0x30,
++    WARM_STAGE_USB_ADT_READY = 0x31,
++    WARM_STAGE_USB_PMGR0 = 0x32,
++    WARM_STAGE_USB_PMGR1 = 0x33,
++    WARM_STAGE_USB_COMPLEX = 0x34,
++    WARM_STAGE_USB_PHY_CONFIG = 0x35,
++    WARM_STAGE_USB_PHY_READY = 0x36,
++    WARM_STAGE_DWC2_ID = 0x37,
++    WARM_STAGE_DWC2_BUFFERS = 0x38,
++    WARM_STAGE_DWC2_RESET = 0x39,
++    WARM_STAGE_DWC2_ENDPOINTS = 0x3a,
++    WARM_STAGE_DWC2_READY = 0x3b,
++    WARM_STAGE_USB_REGISTERED = 0x3c,
++    WARM_STAGE_USB_READY = 0x3d,
++    WARM_STAGE_PROXY_POLL = 0x40,
++    WARM_STAGE_USB_RESET = 0x41,
++    WARM_STAGE_USB_ENUM = 0x42,
++    WARM_STAGE_USB_ADDRESS = 0x43,
++    WARM_STAGE_USB_CONFIGURED = 0x44,
++    WARM_STAGE_USB_DTR = 0x45,
++    WARM_STAGE_PROXY_CONNECTED = 0x46,
++    WARM_STAGE_UARTPROXY = 0x47,
++    WARM_STAGE_PROXY_HOLD = 0x48,
++
++    WARM_STAGE_DT_ENTER = 0x50,
++    WARM_STAGE_DT_FDT_SIZE_BEGIN = 0x51,
++    WARM_STAGE_DT_FDT_SIZE_DONE = 0x52,
++    WARM_STAGE_DT_ALLOC_DONE = 0x53,
++    WARM_STAGE_DT_OPEN_DONE = 0x54,
++
++    WARM_STAGE_ERR_PMGR = 0xe0,
++    WARM_STAGE_ERR_USB_ADT = 0xe1,
++    WARM_STAGE_ERR_USB_REGS = 0xe2,
++    WARM_STAGE_ERR_USB_TYPE = 0xe3,
++    WARM_STAGE_ERR_USB_PMGR0 = 0xe4,
++    WARM_STAGE_ERR_USB_PMGR1 = 0xe5,
++    WARM_STAGE_ERR_DWC2_ID = 0xe6,
++    WARM_STAGE_ERR_DWC2_ALLOC = 0xe7,
++    WARM_STAGE_ERR_DWC2_DMA = 0xe8,
++    WARM_STAGE_ERR_DWC2_PHY = 0xe9,
++    WARM_STAGE_ERR_DWC2 = 0xea,
++    WARM_STAGE_ERR_USB_IODEV = 0xeb,
++    WARM_STAGE_ERR_USB_CFG = 0xec,
++    WARM_STAGE_ERR_DWC2_AHB = 0xed,
++    WARM_STAGE_ERR_DWC2_RESET = 0xee,
++    WARM_STAGE_ERR_HEAP_OOM = 0xef,
++    WARM_STAGE_ERR_EXCEPTION = 0xf0,
++    WARM_STAGE_ERR_MMU_TCR = 0xf1,
++    WARM_STAGE_ERR_MMU_MAIR = 0xf2,
++};
++
++enum warm_usb_debug_state {
++    WARM_USB_RESET = BIT(0),
++    WARM_USB_ENUM_DONE = BIT(1),
++    WARM_USB_ADDRESS = BIT(2),
++    WARM_USB_CONFIGURED = BIT(3),
++    WARM_USB_DTR = BIT(4),
++};
++
++#define WARM_DEBUG_TRACE_HISTORY 256
++struct warm_debug_trace {
++    u64 magic;
++    u32 version;
++    u32 boot_count;
++    u32 sequence;
++    u32 last_stage;
++    u32 last_stage_inverse;
++    u32 reserved;
++    u64 fault_magic;
++    u64 fault_esr;
++    u64 fault_elr;
++    u64 fault_far;
++    u64 fault_spsr;
++    u64 fault_mpidr;
++    u32 history[WARM_DEBUG_TRACE_HISTORY];
++};
++
++#define WARM_COLOR_NAVY     0xff701000u
++#define WARM_COLOR_BLUE     0xffff4000u
++#define WARM_COLOR_SKY      0xffffa000u
++#define WARM_COLOR_AQUA     0xffffff00u
++#define WARM_COLOR_CYAN     0xffffff00u
++#define WARM_COLOR_TEAL     0xffb08000u
++#define WARM_COLOR_MINT     0xffa0ffc0u
++#define WARM_COLOR_GREEN    0xff00d000u
++#define WARM_COLOR_LIME     0xff00ff40u
++#define WARM_COLOR_YELLOW   0xff00ffffu
++#define WARM_COLOR_ORANGE   0xff00a5ffu
++#define WARM_COLOR_RED      0xff0000ffu
++#define WARM_COLOR_DARK_RED 0xff000080u
++#define WARM_COLOR_PINK     0xffc080ffu
++#define WARM_COLOR_MAGENTA  0xffff00ffu
++#define WARM_COLOR_PURPLE   0xff800080u
++#define WARM_COLOR_VIOLET   0xffff80a0u
++#define WARM_COLOR_INDIGO   0xff800040u
++
++extern volatile u32 warm_debug_last_stage;
++extern volatile u32 warm_debug_stage_history[64];
++extern volatile u32 warm_debug_stage_count;
++
++u64 warm_debug_get_sctlr(void);
++void warm_debug_stage(u32 stage, u32 color, u32 rows);
++
++static inline void warm_debug_usb_state(u32 state)
++{
++    if (state & WARM_USB_DTR)
++        warm_debug_stage(WARM_STAGE_USB_DTR, WARM_COLOR_GREEN, 8);
++    else if (state & WARM_USB_CONFIGURED)
++        warm_debug_stage(WARM_STAGE_USB_CONFIGURED, WARM_COLOR_ORANGE, 8);
++    else if (state & WARM_USB_ADDRESS)
++        warm_debug_stage(WARM_STAGE_USB_ADDRESS, WARM_COLOR_YELLOW, 8);
++    else if (state & WARM_USB_ENUM_DONE)
++        warm_debug_stage(WARM_STAGE_USB_ENUM, WARM_COLOR_BLUE, 8);
++    else if (state & WARM_USB_RESET)
++        warm_debug_stage(WARM_STAGE_USB_RESET, WARM_COLOR_CYAN, 8);
++}
++
++#else
++static inline void warm_debug_stage(u32 stage, u32 color, u32 rows)
++{
++    (void)stage;
++    (void)color;
++    (void)rows;
++}
++#endif
++
++#endif
+diff --git a/src/warm_smp.h b/src/warm_smp.h
+new file mode 100644
+index 0000000..7a2a543
+--- /dev/null
++++ b/src/warm_smp.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef __WARM_SMP_H__
++#define __WARM_SMP_H__
++
++#include "types.h"
++
++#define WARM_SMP_CONFIG_MAGIC       0x5741524d534d5031ULL /* WARMSMP1 */
++#define WARM_SMP_MAILBOX_MAGIC      0x314e455031554350ULL
++#define WARM_SMP_MAILBOX_VERSION    1
++#define WARM_SMP_MAILBOX_SIZE       0x180
++
++#define WARM_SMP_CMD_ARM            0x41524d31U
++#define WARM_SMP_CMD_RELEASE        0x52454c31U
++
++#define WARM_SMP_STATUS_RESET       0x00000000U
++#define WARM_SMP_STATUS_ENTERED     0x454e5431U
++#define WARM_SMP_STATUS_PARKED      0x5041524bU
++#define WARM_SMP_STATUS_RELEASE     0x52454c53U
++#define WARM_SMP_STATUS_M1N1        0x4d314e31U
++#define WARM_SMP_STATUS_ERROR       0x45525221U
++
++struct __attribute__((packed, aligned(128))) warm_smp_mailbox {
++    u64 magic;
++    u64 magic_inverse;
++    u32 version;
++    u32 size;
++    u64 generation;
++    u64 generation_inverse;
++    u64 pen_pa;
++    u64 pen_pa_inverse;
++    u64 expected_mpidr;
++    u64 canvas_lo;
++    u64 canvas_hi;
++    u32 flags;
++    u32 flags_inverse;
++    u8 header_pad[0x28];
++
++    u32 command;
++    u32 command_inverse;
++    u64 command_generation;
++    u64 command_generation_inverse;
++    u64 m1n1_entry;
++    u64 m1n1_entry_inverse;
++    u64 m1n1_stack;
++    u64 m1n1_stack_inverse;
++    u64 release_cookie;
++    u64 release_cookie_inverse;
++    u8 command_pad[0x38];
++
++    u32 status;
++    u32 status_inverse;
++    u64 observed_generation;
++    u64 observed_generation_inverse;
++    u64 observed_mpidr;
++    u32 error;
++    u32 error_inverse;
++    u64 trace_sequence;
++    u64 last_pc;
++    u8 status_pad[0x48];
++};
++
++struct __attribute__((packed)) warm_smp_config {
++    u64 magic;
++    u64 mailbox_pa;
++    u64 mailbox_pa_inverse;
++    u64 generation;
++    u64 generation_inverse;
++};
++
++_Static_assert(sizeof(struct warm_smp_mailbox) == WARM_SMP_MAILBOX_SIZE,
++               "warm SMP mailbox size drift");
++_Static_assert(__builtin_offsetof(struct warm_smp_mailbox, command) == 0x80,
++               "warm SMP command offset drift");
++_Static_assert(__builtin_offsetof(struct warm_smp_mailbox, status) == 0x100,
++               "warm SMP status offset drift");
++
++#endif
+-- 
+2.49.0
+

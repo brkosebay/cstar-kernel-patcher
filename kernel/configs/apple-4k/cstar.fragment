@@ -1,0 +1,70 @@
+# C* variant of the apple-4k kernel (CONFIG_ARM64_CSTAR) for the A8 iPod touch 6
+# (n102, iOS 12.4): a kernel that is started from the device's own iOS and runs
+# inside the inherited TTBR1 root. The same rules as ../apple-16k/cstar.fragment,
+# with the 4K regime XNU 12.4 leaves (TCR_EL1 0x22a51a251a: T1SZ = T0SZ = 26,
+# 256 root slots of 1 GiB). This fragment is merged over ./config and resolved
+# with olddefconfig (CSTAR_PLATFORM=apple-4k
+# scripts/kpp/resolve-cstar-orchard-config.sh); the result is committed next to
+# it as ./config-cstar. Every line below must survive the resolution.
+#
+# Required by the design: the image may not write TTBR1_EL1, TCR_EL1 or
+# SCTLR_EL1 with anything but the inherited value, may not touch CPACR_EL1
+# outside cstar_cpacr_gate, and no core may ever lose its state.
+CONFIG_ARM64_CSTAR=y
+# VA_BITS = 64 - T1SZ: three levels, a 256-entry root at level 1.
+CONFIG_ARM64_VA_BITS_38=y
+# CONFIG_ARM64_VA_BITS_39 is not set
+# CONFIG_ARM64_VA_BITS_48 is not set
+# The monitor walks every table below the root, one entry per handshake step:
+# the linear map must stay in 2 MiB blocks. KFENCE and DEBUG_PAGEALLOC make it
+# page-granular (asm/cstar.h refuses them with 4K pages); the rodata default is
+# noalias under 4K C* (arch/arm64/mm/pageattr.c).
+# CONFIG_KFENCE is not set
+# CONFIG_DEBUG_PAGEALLOC is not set
+# KPTI swaps TTBR1 and VBAR on every EL0 entry and exit.
+# CONFIG_UNMAP_KERNEL_AT_EL0 is not set
+# CnP replaces TTBR1; hardware DBM sets TCR.HD.
+# CONFIG_ARM64_CNP is not set
+# CONFIG_ARM64_HW_AFDBM is not set
+# kexec and hibernation rewrite SCTLR and TTBR1 and leave the monitor behind.
+# CONFIG_KEXEC is not set
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_HIBERNATION is not set
+# A core that is taken down restarts in the monitor, not in Linux.
+# CONFIG_HOTPLUG_CPU is not set
+# The same for a core that loses its state in a sleep or idle state (see
+# ../apple-16k/cstar.fragment).
+# CONFIG_PM_SLEEP_SMP is not set
+# CONFIG_CPU_PM is not set
+# CONFIG_ARM_PSCI_CPUIDLE is not set
+#
+# System sleep is suspend-to-idle only.
+CONFIG_SUSPEND=y
+CONFIG_CPU_IDLE=y
+CONFIG_CPU_IDLE_GOV_MENU=y
+CONFIG_ARM_APPLE_CPUIDLE=y
+#
+# Already off in ./config and required to stay off (CPACR_EL1, TCR_EL1 or
+# SCTLR_EL1 users, or TTBR1 replacement):
+# CONFIG_ARM64_SVE is not set
+# CONFIG_ARM64_SME is not set
+# CONFIG_ARM64_POE is not set
+# CONFIG_ARM64_GCS is not set
+# CONFIG_ARM64_MTE is not set
+# CONFIG_ARM64_BTI is not set
+# CONFIG_ARM64_PTR_AUTH is not set
+# CONFIG_ARM64_E0PD is not set
+# CONFIG_ARM64_EPAN is not set
+# CONFIG_ARM64_LPA2 is not set
+# CONFIG_ARM64_SW_TTBR0_PAN is not set
+# CONFIG_ARMV8_DEPRECATED is not set
+# CONFIG_VIRTUALIZATION is not set
+# CONFIG_KASAN is not set
+# CONFIG_MEMORY_HOTPLUG is not set
+# CONFIG_ARM64_PSEUDO_NMI is not set
+# CONFIG_KEXEC_CORE is not set
+# CONFIG_CRASH_DUMP is not set
+#
+# Crash visibility, as on the iPad.
+CONFIG_DRM_PANIC=y
+CONFIG_DRM_PANIC_SCREEN="kmsg"

@@ -1,0 +1,51 @@
+From 917e6f4b81c90a1c8023180234c50b0388676224 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:08:39 +0100
+Subject: [PATCH 29/41] warm: n102: keep the root slot copy off the stack
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/cstar_plan.c | 6 ++++++
+ src/main.c       | 5 +++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/cstar_plan.c b/src/cstar_plan.c
+index d4c54de..714fdcc 100644
+--- a/src/cstar_plan.c
++++ b/src/cstar_plan.c
+@@ -249,7 +249,13 @@ static int find_slide(const struct walk *w, u64 *slide)
+  */
+ int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct cstar_xnu *out)
+ {
++#if defined(WARM_PLATFORM_N102)
++    /* 256 root slots: not on the stack */
++    static struct walk w;
++    w.k = k;
++#else
+     struct walk w = {.k = k};
++#endif
+ 
+ #if defined(WARM_PLATFORM_N102)
+     /* The monitor compares all 64 bits of TCR_EL1 with XNU's kernel-mode
+diff --git a/src/main.c b/src/main.c
+index 93f46e2..0e7263b 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -772,10 +772,11 @@ void m1n1_main(void)
+            inherited_mair);
+ #ifdef WARM_PLATFORM_N102
+     if (inherited_mair != WARM_MAIR_EXPECTED)
+-        printf("WARM: MAIR_EL1 is not the %#lx read in the 16G77 kernel\n", WARM_MAIR_EXPECTED);
++        printf("WARM: MAIR_EL1 is not the %#lx read in the 16G77 kernel\n",
++               (u64)WARM_MAIR_EXPECTED);
+     if (inherited_tcr != WARM_TCR_KERNEL)
+         printf("WARM: TCR_EL1 is not XNU's kernel-mode value %#lx; no kernel can be started "
+-               "from this entry\n", WARM_TCR_KERNEL);
++               "from this entry\n", (u64)WARM_TCR_KERNEL);
+     if (chip_id != WARM_CHIP_ID) {
+         printf("WARM: this body is for " WARM_PLATFORM_NAME ", chip %#x is not its chip\n",
+                chip_id);
+-- 
+2.49.0
+

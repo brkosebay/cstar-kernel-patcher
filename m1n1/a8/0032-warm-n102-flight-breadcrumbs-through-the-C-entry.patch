@@ -1,0 +1,82 @@
+From 8e2f3e2607db1665db5ab9902da11cad3bc4fc71 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Tue, 24 Nov 2026 14:59:24 +0100
+Subject: [PATCH 32/41] warm: n102: flight breadcrumbs through the C entry
+
+The entry code's two marks arrive, the first recorded stage does not. Mark
+each step of _start_c before that stage in the loader's trace page.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/startup.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/startup.c b/src/startup.c
+index 48d31f0..9d8bf7d 100644
+--- a/src/startup.c
++++ b/src/startup.c
+@@ -161,12 +161,23 @@ void dump_boot_args(struct boot_args *ba)
+ }
+ 
+ extern void get_device_info(void);
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++/* start.S: all-ones words at this offset of the loader's trace page, read back after a
++ * reset. Offsets 0x400.. mark how far the C entry got before the first recorded stage. */
++void warm_n102_crumb(u64 offset);
++#define N102_CRUMB(offset) warm_n102_crumb(offset)
++#else
++#define N102_CRUMB(offset) do { } while (0)
++#endif
++
+ void _start_c(void *boot_args, void *base)
+ {
+     UNUSED(base);
+     u32 cpu_id = 0;
+ 
++    N102_CRUMB(0x400);
+     memset64(_bss_start, 0, _bss_end - _bss_start);
++    N102_CRUMB(0x440);
+     boot_args_addr = (u64)boot_args;
+     memcpy(&cur_boot_args, boot_args, sizeof(cur_boot_args));
+ 
+@@ -188,6 +199,7 @@ void _start_c(void *boot_args, void *base)
+     }
+ #endif
+ 
++    N102_CRUMB(0x480);
+     if (in_el2())
+         msr(TPIDR_EL2, cpu_id);
+     else
+@@ -198,6 +210,7 @@ void _start_c(void *boot_args, void *base)
+      * warm path skips the normal cold startup block that ordinarily does
+      * this, but SMP's SoC-specific PMGR offset selection still requires it. */
+     get_device_info();
++    N102_CRUMB(0x4c0);
+     /* kboot's pure FDT fixups consume the parsed firmware metadata.  Without
+      * this cold-start equivalent, dt_set_chosen() reaches strlen(NULL). */
+     if (firmware_init() < 0)
+@@ -205,15 +218,19 @@ void _start_c(void *boot_args, void *base)
+     /* The loader constructs and validates an rv3 boot_args block.  Do not
+      * replay the cold diagnostic parser here: it performs additional ADT
+      * walks while all RAM still has MMU-off Device semantics. */
+-    if (cur_boot_args.revision != 3 || !cur_boot_args.rv3.mem_size_actual)
++    N102_CRUMB(0x500);
++    if (cur_boot_args.revision != 3 || !cur_boot_args.rv3.mem_size_actual) {
++        N102_CRUMB(0x540);
+         while (1)
+             sysop("wfi");
++    }
+     boot_flags = cur_boot_args.rv3.boot_flags;
+     mem_size_actual = cur_boot_args.rv3.mem_size_actual;
+     /* Select the architectural feature table without replaying XNU's CPU
+      * chicken/sysreg programming.  Pick WFE before any secondary is started,
+      * so ordinary SMP bring-up never depends on the uninitialized AIC. */
+     init_cpu_features_only();
++    N102_CRUMB(0x580);
+     smp_set_wfe_mode(true);
+     warm_debug_stage(WARM_STAGE_START_C, WARM_COLOR_NAVY, 64);
+     if (cur_boot_args.video.base == 0) {
+-- 
+2.49.0
+

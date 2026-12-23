@@ -1,0 +1,164 @@
+From 0d73f958129008bc02e7ec09c22a1f91e61576c4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 19:05:35 +0100
+Subject: [PATCH 13/30] warm: leave inherited GPU off for Linux
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ Makefile           |   4 ++
+ src/warm_quiesce.c | 116 +++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 120 insertions(+)
+
+diff --git a/Makefile b/Makefile
+index f8dda07..d70e37c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -82,6 +82,10 @@ endif
+ ifeq ($(WARM_SIO_STOP),0)
+ BASE_CFLAGS += -DWARM_NO_SIO_STOP
+ endif
++# WARM_GFX_OFF=0 leaves the inherited GPU/Fender power state unchanged.
++ifeq ($(WARM_GFX_OFF),0)
++BASE_CFLAGS += -DWARM_NO_GFX_OFF
++endif
+ endif
+ 
+ CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index ced323a..ba27d7a 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -244,6 +244,119 @@ static int sio_cpu_stop(void)
+ }
+ #endif
+ 
++/*
++ * GPU/Fender handoff.
++ *
++ * A cold boot hands Linux the S8000/S8003 GFX power domain off.  An entry
++ * from iOS instead finds it on with the Apple firmware parked at GPC state
++ * zero.  Linux then treats the genpd as already active and misses the
++ * off->on edge which resets Fender and applies the GPU clock record.
++ *
++ * Use Apple's stable-off ordering before withdrawing the PMGR gate.  The
++ * parked case needs no Fender write; otherwise clear the mode and core
++ * request, wait for any pstate request to finish, and request GPC state 0.
++ * No GPU core (R0) register is accessed here.  Leave the domain off so the
++ * kernel performs the same real power-on edge it gets after a cold boot.
++ *
++ * Evidence and the flight plan:
++ * docs/kpp/experiments/cstar-gpu-ios-warm-20261119.md, test T3/T4.
++ */
++#define GFX_MAX_GATES       2
++#define FENDER_MODE         0x10
++#define FENDER_GPC_STATE    0x1000
++#define FENDER_GPC_BUSY     BIT(4)
++#define FENDER_GPC_MASK     GENMASK(4, 0)
++#define FENDER_CORE_REQUEST 0x20000
++#define AIC_SWI_CLEAR       0x4080
++#define AIC_GPU_SWI_WORD    5
++#define AIC_GPU_SWI_BIT     BIT(14)
++
++#ifndef WARM_NO_GFX_OFF
++static int gfx_power_off(void)
++{
++    static const char path[] = "/arm-io/sgx";
++    int adt_path[8];
++    int node = adt_path_offset_trace(adt, path, adt_path);
++    if (node < 0)
++        return 0;
++
++    u64 fender;
++    u32 len = 0;
++    const u32 *gates = adt_getprop(adt, node, "clock-gates", &len);
++    size_t ngates = len / sizeof(u32);
++    if (adt_get_reg(adt, adt_path, "reg", 1, &fender, NULL) < 0 || !gates || !ngates ||
++        ngates > GFX_MAX_GATES) {
++        printf("warm quiesce: %s: no Fender register block or clock gate, skipped\n", path);
++        return -1;
++    }
++
++    u32 raw = 0;
++    if (pmgr_get_ps_raw(gates[0], &raw) < 0) {
++        printf("warm quiesce: %s: power state %u not readable, skipped\n", path, gates[0]);
++        return -1;
++    }
++    printf("warm quiesce: %s: power state %u is %#010x\n", path, gates[0], raw);
++    if ((raw & 0xf) == PMGR_PS_PWRGATE && pmgr_ps_actual(raw) == PMGR_PS_PWRGATE) {
++        printf("warm quiesce: %s: already off, cold handoff state\n", path);
++        return 0;
++    }
++    if ((raw & 0xf) != PMGR_PS_ACTIVE || pmgr_ps_actual(raw) != PMGR_PS_ACTIVE) {
++        printf("warm quiesce: %s: domain is neither fully on nor off; Fender not touched\n",
++               path);
++        return -1;
++    }
++
++    printf("warm quiesce: %s: reading parked Fender state at %#lx\n", path, fender);
++    u32 gpc = read32(fender + FENDER_GPC_STATE);
++    u32 mode = read32(fender + FENDER_MODE);
++    u32 core = read32(fender + FENDER_CORE_REQUEST);
++    printf("warm quiesce: %s: GPC %#x mode %#x core request %#x\n", path, gpc, mode, core);
++
++    if ((gpc & 0xf) || mode || core) {
++        write32(fender + FENDER_MODE, 0);
++        write32(fender + FENDER_CORE_REQUEST, 0);
++
++        u32 polls = 0;
++        while ((read32(fender + FENDER_GPC_STATE) & FENDER_GPC_BUSY) && polls++ < 100)
++            mdelay(1);
++        gpc = read32(fender + FENDER_GPC_STATE);
++        if (gpc & FENDER_GPC_BUSY) {
++            printf("warm quiesce: %s: GPC request bit stayed set; domain left on\n", path);
++            return -1;
++        }
++
++        write32(fender + FENDER_GPC_STATE, FENDER_GPC_BUSY);
++        polls = 0;
++        while ((read32(fender + FENDER_GPC_STATE) & FENDER_GPC_MASK) && polls++ < 100)
++            mdelay(1);
++        gpc = read32(fender + FENDER_GPC_STATE);
++        printf("warm quiesce: %s: GPC stopped at %#x\n", path, gpc);
++        if (gpc & FENDER_GPC_MASK) {
++            printf("warm quiesce: %s: GPC did not reach state 0; domain left on\n", path);
++            return -1;
++        }
++    }
++
++    if (pmgr_power_disable(gates[0]) < 0 || pmgr_get_ps_raw(gates[0], &raw) < 0 ||
++        (raw & 0xf) != PMGR_PS_PWRGATE || pmgr_ps_actual(raw) != PMGR_PS_PWRGATE) {
++        printf("warm quiesce: %s: GFX did not switch off (state %#010x)\n", path, raw);
++        return -1;
++    }
++    printf("warm quiesce: %s: GFX is off at %#010x, left for Linux to power on\n", path, raw);
++
++    int aic_path[8];
++    u64 aic;
++    if (adt_path_offset_trace(adt, "/arm-io/aic", aic_path) >= 0 &&
++        adt_get_reg(adt, aic_path, "reg", 0, &aic, NULL) >= 0) {
++        write32(aic + AIC_SWI_CLEAR + 4 * AIC_GPU_SWI_WORD, AIC_GPU_SWI_BIT);
++        printf("warm quiesce: %s: cleared GPU software interrupt source\n", path);
++    } else {
++        printf("warm quiesce: %s: AIC register block not found after GFX off\n", path);
++    }
++    return 1;
++}
++#endif
++
+ /*
+  * AppleS8000PMGR save/restore latch.
+  *
+@@ -624,6 +737,9 @@ static const struct warm_quiesce_step steps_s8000[] = {
+     {"GPIO interrupt modes off", gpio_irqs_off},
+ #ifndef WARM_NO_SIO_STOP
+     {"SmartIO CPU stopped", sio_cpu_stop},
++#endif
++#ifndef WARM_NO_GFX_OFF
++    {"GPU powered off", gfx_power_off},
+ #endif
+     {"Voltage sequencer hold released", seq_hold_release},
+     {"PMGR save latch restored", pmgr_save_latch_restore},
+-- 
+2.49.0
+

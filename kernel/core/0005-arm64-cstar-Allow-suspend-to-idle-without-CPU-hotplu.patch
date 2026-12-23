@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 22:00:00 +0100
+Subject: [PATCH] arm64: cstar: Allow suspend-to-idle without CPU hotplug or
+ CPU_PM
+
+A C* kernel must never take a core down or let it lose its state: such a
+core restarts in the previous system's monitor and does not return to
+Linux. CONFIG_SUSPEND was therefore off, because PM_SLEEP_SMP selects
+HOTPLUG_CPU, and CONFIG_CPU_IDLE was off because either of them selects
+CPU_PM on arm64, which builds cpu_suspend(), cpu_resume(),
+cpu_do_suspend() and cpu_do_resume(). The last one writes TCR_EL1,
+VBAR_EL1 and SCTLR_EL1.
+
+Suspend-to-idle needs none of that. suspend_enter() leaves through
+s2idle_loop() before it disables the secondary CPUs or runs the syscore
+operations, and the cores wait in the idle loop, in the same WFI as
+when they are idle. Let a C* kernel have that and nothing else:
+
+  - PM_SLEEP_SMP depends on !ARM64_CSTAR, so SUSPEND no longer selects
+    HOTPLUG_CPU, freeze_secondary_cpus() is not built and
+    suspend_disable_secondary_cpus() is the empty stub. HOTPLUG_CPU
+    itself depends on !ARM64_CSTAR. ARCH_SUPPORTS_KEXEC follows
+    PM_SLEEP_SMP and goes away with it.
+  - arm64 does not select CPU_PM under ARM64_CSTAR. sleep.o and
+    suspend.o are not built, cpu_do_suspend and cpu_do_resume are not
+    assembled, and ARCH_HIBERNATION_POSSIBLE, which depends on CPU_PM,
+    is off, so hibernation cannot be configured.
+  - valid_state() is false under ARM64_CSTAR: whatever a platform
+    registers with suspend_set_ops(), "standby" and "deep" are not
+    offered and "mem" is suspend-to-idle.
+  - The PSCI driver's two users of cpu_suspend() and cpu_resume() are
+    left out: psci_cpu_suspend_enter() is not built and the
+    SYSTEM_SUSPEND operations are not registered.
+
+Without CONFIG_ARM64_CSTAR nothing changes.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/Kconfig           | 8 +++++++-
+ drivers/firmware/psci/psci.c | 8 ++++++--
+ kernel/power/Kconfig         | 1 +
+ kernel/power/suspend.c       | 6 ++++++
+ 4 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 6620b02..2ca9588 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -110,7 +110,7 @@ config ARM64
+ 	select BUILDTIME_TABLE_SORT
+ 	select CLONE_BACKWARDS
+ 	select COMMON_CLK
+-	select CPU_PM if (SUSPEND || CPU_IDLE)
++	select CPU_PM if (SUSPEND || CPU_IDLE) && !ARM64_CSTAR
+ 	select CPUMASK_OFFSTACK if NR_CPUS > 256
+ 	select DCACHE_WORD_ACCESS
+ 	select HAVE_EXTRA_IPI_TRACEPOINTS
+@@ -1529,6 +1529,11 @@ config ARM64_CSTAR
+ 	help
+ 	  Use the warm-entry XNU translation regime and reserve its root slots.
+ 
++	  A core that loses its state restarts in the previous system's
++	  monitor, so such a kernel has no CPU hotplug and no CPU context
++	  save and restore (CPU_PM). The only system sleep is suspend-to-idle,
++	  in which the cores wait in WFI as they do when idle.
++
+ choice
+ 	prompt "Virtual address space size"
+ 	default ARM64_VA_BITS_52
+@@ -1657,6 +1662,7 @@ config NR_CPUS
+ 
+ config HOTPLUG_CPU
+ 	bool "Support for hot-pluggable CPUs"
++	depends on !ARM64_CSTAR
+ 	select GENERIC_IRQ_MIGRATION
+ 	help
+ 	  Say Y here to experiment with turning CPUs off and on.  CPUs
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index e73bae6..b5b5e22 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -487,7 +487,11 @@ static int __init psci_debugfs_init(void)
+ late_initcall(psci_debugfs_init)
+ #endif
+ 
+-#ifdef CONFIG_CPU_IDLE
++/*
++ * A C* kernel has no cpu_suspend() and no cpu_resume(): a CPU that loses its
++ * state does not come back to Linux.
++ */
++#if defined(CONFIG_CPU_IDLE) && !defined(CONFIG_ARM64_CSTAR)
+ static noinstr int psci_suspend_finisher(unsigned long state)
+ {
+ 	u32 power_state = state;
+@@ -583,7 +587,7 @@ static void __init psci_init_system_suspend(void)
+ {
+ 	int ret;
+ 
+-	if (!IS_ENABLED(CONFIG_SUSPEND))
++	if (!IS_ENABLED(CONFIG_SUSPEND) || IS_ENABLED(CONFIG_ARM64_CSTAR))
+ 		return;
+ 
+ 	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
+diff --git a/kernel/power/Kconfig b/kernel/power/Kconfig
+index 71165e7..6cb3c1e 100644
+--- a/kernel/power/Kconfig
++++ b/kernel/power/Kconfig
+@@ -145,6 +145,7 @@ config PM_SLEEP
+ config PM_SLEEP_SMP
+ 	def_bool y
+ 	depends on SMP
++	depends on !ARM64_CSTAR
+ 	depends on ARCH_SUSPEND_POSSIBLE || ARCH_HIBERNATION_POSSIBLE
+ 	depends on PM_SLEEP
+ 	select HOTPLUG_CPU
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index 57c4426..38a03e0 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -180,7 +180,13 @@ static bool valid_state(suspend_state_t state)
+ 	 * support and need to be valid to the low-level implementation.
+ 	 *
+ 	 * No ->valid() or ->enter() callback implies that none are valid.
++	 *
++	 * A C* kernel (arm64) cannot take a CPU down or lose its state, and
++	 * is built without the code for it: no platform may offer them.
+ 	 */
++	if (IS_ENABLED(CONFIG_ARM64_CSTAR))
++		return false;
++
+ 	return suspend_ops && suspend_ops->valid && suspend_ops->valid(state) &&
+ 		suspend_ops->enter;
+ }

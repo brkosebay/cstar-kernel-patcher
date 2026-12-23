@@ -1,0 +1,94 @@
+From fb8044115a37f2e593a3c8f7e907762a9db1a5f1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Tue, 24 Nov 2026 16:41:49 +0100
+Subject: [PATCH 35/41] warm: n102: clean USB detach, watchdog armed before USB
+ start
+
+Review of the stalled enumeration (2026-11-24): the host still had the iOS
+device on the port and the body swapped devices within about 20 ms. Stay
+off the bus for 2.5 s on n102. Arm the 30 s watchdog before usb_init() so a
+stall there is covered too, and let a host that connects during the hold
+loop keep its session.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/main.c     | 26 +++++++++++++++++++++-----
+ src/usb_dwc2.c |  8 ++++++++
+ 2 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/src/main.c b/src/main.c
+index 763cf45..525004a 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -809,7 +809,17 @@ void m1n1_main(void)
+     warm_debug_stage(WARM_STAGE_PMGR_READY, WARM_COLOR_TEAL, 64);
+ 
+     warm_debug_stage(WARM_STAGE_USB_BEGIN, WARM_COLOR_VIOLET, 64);
++#ifdef WARM_PLATFORM_N102
++    /* n102 flights are flown with nobody at the device: a body that hangs must fall back
++     * to iOS by itself. From here on the watchdog runs with a 30 s deadline; the proxy
++     * poll loop kicks it, and it is disabled only when a host has connected. A body that
++     * never gets a host stops kicking after the poll limit and is reset. */
++    wdt_arm(30);
++#endif
+     usb_init();
++#ifdef WARM_PLATFORM_N102
++    wdt_kick();
++#endif
+     bool usb_ready = usb_is_ready();
+     if (!usb_ready) {
+ #if WARM_AUTOBOOT_SECONDS > 0
+@@ -841,11 +851,7 @@ void m1n1_main(void)
+      * the same MMU-on state, as the one a proxy host issues in its first
+      * session; a host that still issues it writes the same value again. */
+ #ifdef WARM_PLATFORM_N102
+-    /* n102 flights are flown with nobody at the device: a body that hangs here must fall
+-     * back to iOS by itself. Keep the watchdog, with a 30 s deadline, kick it while the
+-     * proxy poll loop below runs, and disable it only when a host has connected. A body
+-     * that never gets a host stops kicking after the poll limit and is reset. */
+-    wdt_arm(30);
++    wdt_kick(); /* armed before usb_init(), see there */
+ #else
+     wdt_disable();
+ #endif
+@@ -900,6 +906,16 @@ void m1n1_main(void)
+ #endif
+     warm_debug_stage(WARM_STAGE_PROXY_HOLD, WARM_COLOR_MAGENTA, 64);
+     while (1) {
++#ifdef WARM_PLATFORM_N102
++        /* Not kicked here: without a host the watchdog ends the flight 30 s after the
++         * poll loop. A host that connects only now still gets its session. */
++        static bool n102_host_seen;
++        if (!n102_host_seen &&
++            (iodev_can_write(IODEV_USB0) || iodev_can_write(IODEV_USB_VUART))) {
++            n102_host_seen = true;
++            wdt_disable();
++        }
++#endif
+         warm_proxy_run_or_chainload();
+         mdelay(10);
+     }
+diff --git a/src/usb_dwc2.c b/src/usb_dwc2.c
+index 09733a9..876176b 100644
+--- a/src/usb_dwc2.c
++++ b/src/usb_dwc2.c
+@@ -1501,7 +1501,15 @@ dwc2_dev_t *usb_dwc2_init(u64 regs)
+ #ifdef WARM_ENTRY
+     /* iOS may leave endpoints and DMA active.  Force a real disconnect and
+      * bounded core reset before programming the gadget from scratch. */
++#ifdef WARM_PLATFORM_N102
++    /* n102 is entered from a running iOS: the host still has the iOS device enumerated
++     * on this port. A 10 ms disconnect is too short for it to notice (flight of
++     * 2026-11-24: the host kept the old device for minutes and never finished
++     * enumerating the new one). Stay off the bus long enough for a clean detach. */
++    mdelay(2500);
++#else
+     mdelay(10);
++#endif
+     write32(regs + DWC2_GINTMSK, 0);
+     clear32(regs + DWC2_GAHBCFG, DWC2_GAHBCFG_DMA_EN);
+     __asm__ volatile("dsb sy" ::: "memory");
+-- 
+2.49.0
+

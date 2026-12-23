@@ -1,0 +1,1816 @@
+From a8432b11eb0ef7b9ca7a3d096d3b2919320860d4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 19:34:38 +0100
+Subject: [PATCH 08/41] warm: Boot a boot entry of the internal disk without a
+ host
+
+After an entry from a running iOS the kernel has to be one that keeps that
+system's page tables (C*), placed so that nothing of its kernel image or
+translation tables is overwritten. Until now a host did this through the
+proxy (linux-a9 scripts/kpp/cstar-k2-loader.py): it built the keep bitmap,
+chose every address and pushed kernel, initrd and device tree over USB.
+m1n1 now does it itself, from a boot entry on the boot partition.
+
+- src/cstar_plan.c: keep bitmap (root page, table pages under root slots
+  0, 4 and 7, every mapped page of every XNU segment), confirmation by
+  XNU's own boot_args, run count, placement plan and the check each write
+  goes through. Pure logic, one check per check of the Python reference;
+  it also compiles on a host. The XNU slide is found from three anchors
+  (CRC-32 of 32 bytes each, src/cstar_xnu_20h350.h: addresses, sizes and
+  checksums only), so nothing has to be passed in from the iOS side.
+- src/cstar_loader.c: the sequence. Read-only checks first, then storage
+  start, entry choice, plan, files from the disk straight into their
+  regions, storage shutdown, boot arguments (the entry's options plus the
+  ones that describe this boot path), bitmap, CPU1, device tree, unpack,
+  kboot_cstar_k2_finalize, read-back of the final tree, kboot_boot.
+- bls.rs: the key `orchard-entry ios` (or `-cstar` in the version or id)
+  marks an entry as built for entry from iOS. Such an entry is not
+  bootable on a cold boot and only such entries are bootable after an
+  entry from iOS. The key is passed on in the listing. m1n1 has no menu:
+  it boots the entry marked `orchard-entry ios default`, else the only
+  bootable one, and refuses to guess between several.
+- main.c: the watchdog the previous OS left armed is switched off once the
+  console is up, by the call a proxy host used to issue in its first
+  session. With WARM_AUTOBOOT=<seconds> a body boots from the disk when no
+  proxy host opened the USB port in that time, also when USB did not come
+  up; a failure leaves its reason on the screen and serves the proxy.
+  Without the option the proxy stays the only way on.
+- proxy: 0x706 builds bitmap and plan for a host to compare with its own
+  (no writes), 0x707 runs the on-device boot on a host's command.
+
+Not flown.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ Makefile               |   7 +-
+ config.h               |   6 +
+ rust/src/bls.rs        | 223 +++++++++++++++-
+ src/bootmgr.c          |  11 +
+ src/cstar_loader.c     | 569 +++++++++++++++++++++++++++++++++++++++++
+ src/cstar_loader.h     |  35 +++
+ src/cstar_plan.c       | 409 +++++++++++++++++++++++++++++
+ src/cstar_plan.h       | 121 +++++++++
+ src/cstar_xnu_20h350.h |  21 ++
+ src/kboot.c            |  12 -
+ src/kboot.h            |  15 ++
+ src/main.c             |  61 ++++-
+ src/proxy.c            |  13 +
+ src/proxy.h            |   2 +
+ src/warm_debug.h       |   3 +
+ 15 files changed, 1487 insertions(+), 21 deletions(-)
+ create mode 100644 src/cstar_loader.c
+ create mode 100644 src/cstar_loader.h
+ create mode 100644 src/cstar_plan.c
+ create mode 100644 src/cstar_plan.h
+ create mode 100644 src/cstar_xnu_20h350.h
+
+diff --git a/Makefile b/Makefile
+index bee9d11..f8dda07 100644
+--- a/Makefile
++++ b/Makefile
+@@ -73,6 +73,11 @@ BASE_CFLAGS := -O2 -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
+ # WARM_ENTRY blocks in src/main.c.
+ ifeq ($(WARM_ENTRY),1)
+ BASE_CFLAGS += -DWARM_ENTRY
++# WARM_AUTOBOOT=<seconds>: with no proxy host on USB after that long, boot
++# from the internal disk (src/cstar_loader.c).  Unset or 0: proxy only.
++ifneq ($(WARM_AUTOBOOT),)
++BASE_CFLAGS += -DWARM_AUTOBOOT_SECONDS=$(WARM_AUTOBOOT)
++endif
+ # WARM_SIO_STOP=0 leaves the SmartIO coprocessor as the previous OS had it
+ ifeq ($(WARM_SIO_STOP),0)
+ BASE_CFLAGS += -DWARM_NO_SIO_STOP
+@@ -211,7 +216,7 @@ FP_OBJECTS := \
+ MONITOR_OBJS := build/monitor_stub.o
+ 
+ ifeq ($(WARM_ENTRY),1)
+-OBJECTS += warm_quiesce.o
++OBJECTS += warm_quiesce.o cstar_plan.o cstar_loader.o
+ endif
+ 
+ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
+diff --git a/config.h b/config.h
+index 573d372..58a6bc3 100644
+--- a/config.h
++++ b/config.h
+@@ -10,6 +10,12 @@
+ #ifdef WARM_ENTRY
+ // iOS-entered ("warm") body: the proxy on USB is the only way in or out
+ #define WARM_PROXY_SECONDS 5
++/* Seconds a proxy host has to open the USB port before this m1n1 boots from
++ * the internal disk by itself (make WARM_AUTOBOOT=<seconds>).  0: never; the
++ * proxy is the only way on, as before. */
++#ifndef WARM_AUTOBOOT_SECONDS
++#define WARM_AUTOBOOT_SECONDS 0
++#endif
+ /* The iOS loader owns a 12 MiB physical canvas and places this heap after
+  * the flat image plus its 2 MiB BSS/stack reserve. */
+ #define WARM_DEBUG_HEAP_SIZE (6 * SZ_1M)
+diff --git a/rust/src/bls.rs b/rust/src/bls.rs
+index 35ddc1b..7932dce 100644
+--- a/rust/src/bls.rs
++++ b/rust/src/bls.rs
+@@ -72,6 +72,47 @@ impl Entry {
+     }
+ }
+ 
++/// The key that says which boot path an entry's kernel is built for. It is
++/// not a BLS key; other boot loaders ignore it.
++///
++/// `orchard-entry ios` marks a kernel that only runs when m1n1 was entered
++/// from a running iOS (it keeps that system's page tables); a cold boot of it
++/// dies. `orchard-entry ios default` also makes it the entry booted without
++/// input on that path. An entry without the key is still an iOS entry if its
++/// `version` or its id contains `-cstar`. The host tools use the same rule
++/// (`ios_only()` in Orchard's launch.py).
++pub const ENTRY_PATH_KEY: &str = "orchard-entry";
++
++/// (built for entry from iOS, default on that path)
++pub fn ios_entry(entry: &Entry) -> (bool, bool) {
++    let version = entry.get("version").unwrap_or("");
++    let mut ios = version.contains("-cstar") || entry.id.contains("-cstar");
++    let mut default = false;
++    for value in entry.all(ENTRY_PATH_KEY) {
++        let mut words = value.split_ascii_whitespace();
++        if words.next() == Some("ios") {
++            ios = true;
++            default |= words.next() == Some("default");
++        }
++    }
++    (ios, default)
++}
++
++/// Was this m1n1 entered from a running iOS? Then only iOS entries can boot,
++/// otherwise only the others.
++#[cfg(not(test))]
++fn ios_path() -> bool {
++    extern "C" {
++        fn bootmgr_ios_entry_path() -> bool;
++    }
++    unsafe { bootmgr_ios_entry_path() }
++}
++
++#[cfg(test)]
++fn ios_path() -> bool {
++    false
++}
++
+ /// Parses one entry file. Unknown keys are kept; they don't make it unbootable.
+ pub fn parse_entry(id: &str, text: &str) -> Entry {
+     let mut keys = Vec::new();
+@@ -322,6 +363,15 @@ where
+             }
+         };
+         check(&mut entry, &root_dir, &roots, devicetree);
++        match (ios_entry(&entry).0, ios_path()) {
++            (true, false) => entry
++                .problems
++                .push("built for entry from iOS only".to_string()),
++            (false, true) => entry
++                .problems
++                .push("not built for entry from iOS".to_string()),
++            _ => {}
++        }
+         entries.push(entry);
+     }
+     entries.sort_by(entry_cmp);
+@@ -532,8 +582,9 @@ fn check<IO: ReadWriteSeek>(
+     entry.problems = problems;
+ }
+ 
+-/// The keys BLS defines; only these are passed on, so an unknown key in an
+-/// entry file can't pose as one of the lines `render` adds.
++/// The keys BLS defines, and Orchard's boot path key; only these are passed
++/// on, so an unknown key in an entry file can't pose as one of the lines
++/// `render` adds.
+ const BLS_KEYS: &[&str] = &[
+     "title",
+     "version",
+@@ -547,6 +598,7 @@ const BLS_KEYS: &[&str] = &[
+     "devicetree-overlay",
+     "architecture",
+     "uki",
++    ENTRY_PATH_KEY,
+ ];
+ 
+ /// The version of the text `render` writes, its first line.
+@@ -673,7 +725,12 @@ pub unsafe extern "C" fn rust_boot_entry_load(
+     };
+     let paint: Option<&mut dyn FnMut(Result<(&[u8], u32, u32), String>)> =
+         if splash { Some(&mut paint) } else { None };
+-    match load_entry(storage::MainStorage::new, id, devicetree, alloc, paint) {
++    let loaded = load_entry(storage::MainStorage::new, id, devicetree, alloc, paint);
++    unsafe { finish_load(id, loaded, files) }
++}
++
++unsafe fn finish_load(id: &str, loaded: Result<Loaded, String>, files: *mut BootFiles) -> c_int {
++    match loaded {
+         Err(error) => {
+             println!("bls: {}", error);
+             -1
+@@ -702,6 +759,166 @@ pub unsafe extern "C" fn rust_boot_entry_load(
+     }
+ }
+ 
++/// The entry to boot when nobody chooses: the one bootable entry marked
++/// default for this boot path, else the only bootable entry.
++pub fn pick_entry(entries: &[Entry]) -> Result<&Entry, usize> {
++    let bootable: Vec<&Entry> = entries.iter().filter(|e| e.bootable()).collect();
++    let defaults: Vec<&Entry> = bootable
++        .iter()
++        .copied()
++        .filter(|e| ios_entry(e).1)
++        .collect();
++    match (defaults.len(), bootable.len()) {
++        (1, _) => Ok(defaults[0]),
++        (0, 1) => Ok(bootable[0]),
++        (_, n) => Err(n),
++    }
++}
++
++/// Lists the entries of main storage (which the caller has initialised) on
++/// the console and writes the id of the one to boot without input into `id`
++/// (`cap` bytes, NUL-terminated). Returns 1 if there is one, 0 if no entry is
++/// bootable on this boot path, the number of bootable entries if a choice is
++/// needed, -1 if the disk can't be read.
++#[no_mangle]
++pub unsafe extern "C" fn rust_boot_entry_pick(
++    devicetree: *const c_char,
++    id: *mut c_char,
++    cap: c_size_t,
++) -> c_int {
++    let devicetree = match devicetree.is_null() {
++        true => None,
++        false => unsafe { CStr::from_ptr(devicetree) }.to_str().ok(),
++    };
++    let listing = read_entries(storage::MainStorage::new, devicetree);
++    log(&listing);
++    let Ok(listing) = listing else {
++        return -1;
++    };
++    match pick_entry(&listing.entries) {
++        Ok(entry) if entry.id.len() < cap => {
++            unsafe {
++                core::ptr::copy_nonoverlapping(entry.id.as_ptr(), id as *mut u8, entry.id.len());
++                *id.add(entry.id.len()) = 0;
++            }
++            1
++        }
++        Ok(_) => -1,
++        Err(n) => n as c_int,
++    }
++}
++
++#[repr(C)]
++pub struct EntrySizes {
++    /// The kernel file as stored (gzip or Image).
++    kernel: c_size_t,
++    /// All initrds together.
++    initrd: c_size_t,
++    devicetree: c_size_t,
++    /// Bytes of the start of the kernel file copied to `head`.
++    head: c_size_t,
++}
++
++/// The sizes of the files of the bootable entry `id` and the first bytes of
++/// its kernel file, without loading anything. Returns 0, or -1 with the
++/// reason on the console.
++#[no_mangle]
++pub unsafe extern "C" fn rust_boot_entry_probe(
++    id: *const c_char,
++    devicetree: *const c_char,
++    head: *mut u8,
++    head_cap: c_size_t,
++    sizes: *mut EntrySizes,
++) -> c_int {
++    let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
++        println!("bls: the entry id is not UTF-8");
++        return -1;
++    };
++    let devicetree = match devicetree.is_null() {
++        true => None,
++        false => unsafe { CStr::from_ptr(devicetree) }.to_str().ok(),
++    };
++    let head = unsafe { core::slice::from_raw_parts_mut(head, head_cap) };
++    let result = with_entries(storage::MainStorage::new, devicetree, |dir, entries| {
++        let entry = entries
++            .iter()
++            .find(|e| e.id == id)
++            .ok_or_else(|| format!("No boot entry {}", id))?;
++        if let Some(problem) = entry.problems.first() {
++            return Err(format!("{} is not bootable: {}", id, problem));
++        }
++        let path = entry.get("linux").unwrap_or_default();
++        let kernel = probe(dir, path)?.0 as usize;
++        let n = kernel.min(head.len());
++        read_into(dir, path, &mut head[..n])?;
++        let mut initrd = 0;
++        for path in entry.all("initrd") {
++            initrd += probe(dir, path)?.0 as usize;
++        }
++        let devicetree = probe(dir, entry.get("devicetree").unwrap_or_default())?.0 as usize;
++        Ok(EntrySizes {
++            kernel,
++            initrd,
++            devicetree,
++            head: n,
++        })
++    });
++    match result {
++        Err(error) => {
++            println!("bls: {}", error);
++            -1
++        }
++        Ok(found) => {
++            unsafe { *sizes = found };
++            0
++        }
++    }
++}
++
++#[repr(C)]
++pub struct BootDest {
++    ptr: *mut u8,
++    cap: c_size_t,
++}
++
++/// As `rust_boot_entry_load`, but into memory the caller chose: `dests` are
++/// three places, for the kernel file, the initrds and the device tree, in
++/// that order. A file that does not fit its place fails the load. No splash.
++#[no_mangle]
++pub unsafe extern "C" fn rust_boot_entry_load_into(
++    id: *const c_char,
++    devicetree: *const c_char,
++    dests: *const BootDest,
++    files: *mut BootFiles,
++) -> c_int {
++    let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
++        println!("bls: the entry id is not UTF-8");
++        return -1;
++    };
++    let devicetree = match devicetree.is_null() {
++        true => None,
++        false => unsafe { CStr::from_ptr(devicetree) }.to_str().ok(),
++    };
++    let dests = unsafe { core::slice::from_raw_parts(dests, 3) };
++    // load_entry asks for the kernel, the initrds and the device tree, once each.
++    let mut next = 0;
++    let alloc = |size: usize, align: usize| -> *mut u8 {
++        let Some(dest) = dests.get(next) else {
++            return core::ptr::null_mut();
++        };
++        next += 1;
++        if size <= 1 && dest.cap == 0 {
++            return core::ptr::NonNull::<u64>::dangling().as_ptr() as *mut u8;
++        }
++        if size > dest.cap || (dest.ptr as usize) % align != 0 {
++            return core::ptr::null_mut();
++        }
++        dest.ptr
++    };
++    let loaded = load_entry(storage::MainStorage::new, id, devicetree, alloc, None);
++    unsafe { finish_load(id, loaded, files) }
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn rust_free_boot_entries(data: *mut c_void, size: c_size_t) {
+     if !data.is_null() {
+diff --git a/src/bootmgr.c b/src/bootmgr.c
+index b91b6a6..9993a76 100644
+--- a/src/bootmgr.c
++++ b/src/bootmgr.c
+@@ -14,6 +14,17 @@
+ 
+ #include "tinf/tinf.h"
+ 
++/* Called from Rust (bls.rs): was m1n1 entered from a running iOS?  Then only
++ * entries built for that can boot, otherwise only the others. */
++bool bootmgr_ios_entry_path(void)
++{
++#ifdef WARM_ENTRY
++    return true;
++#else
++    return false;
++#endif
++}
++
+ #ifdef CHAINLOADING
+ 
+ #define KERNEL_ALIGN (2 << 20)
+diff --git a/src/cstar_loader.c b/src/cstar_loader.c
+new file mode 100644
+index 0000000..0480248
+--- /dev/null
++++ b/src/cstar_loader.c
+@@ -0,0 +1,569 @@
++/* SPDX-License-Identifier: MIT */
++
++/*
++ * On-device loader for a kernel that runs under the page tables of the OS
++ * m1n1 was entered from (C*): what a host did through the proxy
++ * (linux-a9 scripts/kpp/cstar-k2-loader.py main()), with the kernel, initrd,
++ * device tree and options taken from a boot entry on the internal disk.
++ *
++ * Nothing of the previous OS's kernel image or translation tables is written:
++ * every byte goes to a region of the placement plan, and each write is checked
++ * against the plan and the keep bitmap first.
++ */
++
++#include "../build/build_cfg.h"
++
++#include "cstar_loader.h"
++#include "cstar_plan.h"
++#include "cpu_regs.h"
++#include "kboot.h"
++#include "malloc.h"
++#include "memory.h"
++#include "smp.h"
++#include "string.h"
++#include "utils.h"
++#include "xnuboot.h"
++
++#include "libfdt/libfdt.h"
++#include "tinf/tinf.h"
++
++#if defined(WARM_ENTRY) && defined(CHAINLOADING)
++
++#define MAX_NAME      256
++#define MAX_BOOTARGS  2048
++#define HEAD_SIZE     0x10000
++#define ARM64_MAGIC   0x644d5241 /* "ARM\x64" */
++#define REPORT_MAGIC  0x4e4c505241545343ULL /* "CSTARPLN" */
++
++struct boot_files {
++    void *kernel;
++    size_t kernel_size;
++    void *initrd;
++    size_t initrd_size;
++    void *devicetree;
++    size_t devicetree_size;
++    char *options;
++};
++
++struct entry_sizes {
++    size_t kernel, initrd, devicetree, head;
++};
++
++struct boot_dest {
++    void *ptr;
++    size_t cap;
++};
++
++int rust_boot_entry_pick(const char *devicetree, char *id, size_t cap);
++int rust_boot_entry_probe(const char *id, const char *devicetree, u8 *head, size_t head_cap,
++                          struct entry_sizes *sizes);
++int rust_boot_entry_load_into(const char *id, const char *devicetree,
++                              const struct boot_dest *dests, struct boot_files *files);
++
++struct cstar_plan_report cstar_plan_report = {.magic = REPORT_MAGIC, .status = ~0ULL};
++
++/* The whole DRAM window is identity-mapped. */
++const u64 *cstar_page(u64 pa)
++{
++    return (const u64 *)pa;
++}
++
++void cstar_read(u64 pa, void *dst, u64 len)
++{
++    memcpy(dst, (const void *)pa, len);
++}
++
++#define fail(...)                                                                                  \
++    ({                                                                                             \
++        printf("CSTAR-LDR ABORT: " __VA_ARGS__);                                                   \
++        -1;                                                                                        \
++    })
++
++struct state {
++    struct warm_cstar_entry regs;
++    struct cstar_keep keep;
++    struct cstar_xnu xnu;
++    struct cstar_plan plan;
++    u64 keep_pages, largest, largest_at;
++    u32 runs;
++    bool storage_down;
++};
++
++/* The entry capture and m1n1's own place (the Python main() before build_keep). */
++static int check_entry(struct state *s)
++{
++    const struct warm_cstar_entry *e = &warm_cstar_entry;
++    u64 base = (u64)_base;
++
++    if (e->magic != WARM_CSTAR_MAGIC || e->captured != 1)
++        return fail("no entry capture (magic %#lx, captured %lu)\n", e->magic, e->captured);
++    if (cur_boot_args.phys_base != e->phys_base || cur_boot_args.mem_size > e->mem_size ||
++        !e->mem_size)
++        return fail("m1n1 boot_args window %#lx+%#lx disagrees with entry capture %#lx+%#lx\n",
++                    cur_boot_args.phys_base, cur_boot_args.mem_size, e->phys_base, e->mem_size);
++    u64 window_end = e->phys_base + e->mem_size;
++    if (base < window_end || cur_boot_args.top_of_kernel_data < window_end)
++        return fail("m1n1 (%#lx, heap %#lx) is inside the DRAM window\n", base,
++                    cur_boot_args.top_of_kernel_data);
++    printf("CSTAR-LDR entry TTBR1=%#lx TCR=%#lx SCTLR=%#lx VBAR=%#lx\n", e->ttbr1, e->tcr,
++           e->sctlr, e->vbar);
++    printf("CSTAR-LDR window %#lx+%#lx, m1n1 base %#lx\n", e->phys_base, e->mem_size, base);
++    if (e->sctlr & WARM_CSTAR_MCI)
++        return fail("entry SCTLR still has M/C/I set; this is not the warm MMU-off entry\n");
++    if ((e->vbar >> 63) != 1 || (e->vbar & 0x7ff))
++        return fail("captured VBAR is not an XNU kernel vector address\n");
++    s->regs = *e;
++    return 0;
++}
++
++/* Keep bitmap in m1n1's heap, boot_args confirmation, run limit. */
++static int build_keep(struct state *s)
++{
++    const struct warm_cstar_entry *e = &s->regs;
++    u8 *bits = memalign(SZ_16K, cstar_keep_len(e->mem_size));
++
++    if (!bits)
++        return fail("no memory for the keep bitmap\n");
++    if (cstar_keep_init(&s->keep, e->phys_base, e->mem_size, bits) ||
++        cstar_keep_build(&s->keep, e->ttbr1, e->tcr, CSTAR_NO_SLIDE, &s->xnu))
++        return -1;
++    if (s->xnu.root <= s->xnu.image_hi)
++        return fail("TTBR1 root %#lx does not follow the XNU image ending at %#lx\n", s->xnu.root,
++                    s->xnu.image_hi);
++    if (cstar_confirm_boot_args(e->phys_base, e->mem_size, s->xnu.image_hi, s->xnu.root))
++        return -1;
++    cstar_keep_stats(&s->keep, &s->keep_pages, &s->runs, &s->largest, &s->largest_at);
++    printf("CSTAR-LDR keep: %lu pages in %u runs; largest free run %#lx at %#lx\n", s->keep_pages,
++           s->runs, s->largest, s->largest_at);
++    if (s->runs > CSTAR_MAX_KEEP_RUNS)
++        return fail("%u keep runs exceed what the kernel can reserve (%u)\n", s->runs,
++                    CSTAR_MAX_KEEP_RUNS);
++    return 0;
++}
++
++u64 cstar_plan_only(u64 kernel, u64 initrd, u64 fdt, u64 gz, u64 dtb, u64 search_base)
++{
++    static struct state s;
++    struct cstar_plan_report *r = &cstar_plan_report;
++    struct cstar_sizes sizes = {kernel, initrd, fdt, gz, dtb};
++
++    if (s.keep.bits)
++        free(s.keep.bits);
++    memset(&s, 0, sizeof(s));
++    r->status = 1;
++    if (check_entry(&s))
++        return r->status;
++    r->status = 2;
++    if (build_keep(&s))
++        return r->status;
++    r->status = 3;
++    if (cstar_plan_build(&s.plan, &s.keep, search_base, &sizes))
++        return r->status;
++
++    r->slide = s.xnu.slide;
++    r->root = s.xnu.root;
++    r->image_lo = s.xnu.image_lo;
++    r->image_hi = s.xnu.image_hi;
++    r->keep_pages = s.keep_pages;
++    r->runs = s.runs;
++    r->largest = s.largest;
++    r->largest_at = s.largest_at;
++    r->bitmap_pa = (u64)s.keep.bits;
++    r->bitmap_len = s.keep.len;
++    for (int i = 0; i < CSTAR_R_COUNT; i++) {
++        r->region[i][0] = s.plan.r[i].pa;
++        r->region[i][1] = s.plan.r[i].size;
++    }
++    r->status = 0;
++    return 0;
++}
++
++/* The arm64 Image header of a kernel file, without unpacking the file: of a
++ * gzip file the start of the stream is unpacked into a small buffer. */
++static int kernel_header(const u8 *head, size_t len, bool *gz, struct kernel_header *hdr)
++{
++    *gz = len >= 2 && head[0] == 0x1f && head[1] == 0x8b;
++    if (!*gz) {
++        if (len < sizeof(*hdr))
++            return fail("kernel file is too short\n");
++        memcpy(hdr, head, sizeof(*hdr));
++        return 0;
++    }
++
++    size_t at = 10;
++    if (len < 18 || head[2] != 8)
++        return fail("kernel file is not a deflate gzip file\n");
++    u8 flags = head[3];
++    if (flags & 4) /* FEXTRA */
++        at += 2 + (head[10] | (head[11] << 8));
++    for (u8 bit = 8; bit <= 16; bit <<= 1) { /* FNAME, FCOMMENT */
++        if (!(flags & bit))
++            continue;
++        while (at < len && head[at])
++            at++;
++        at++;
++    }
++    if (flags & 2) /* FHCRC */
++        at += 2;
++    if (at + 64 > len)
++        return fail("gzip header of the kernel file is too long\n");
++
++    static u8 out[SZ_16K];
++    unsigned int out_len = sizeof(out), in_len = len - at;
++    memset(out, 0, sizeof(out));
++    /* Ends with "buffer full" or "out of input"; the start is what is wanted. */
++    tinf_uncompress(out, &out_len, head + at, &in_len);
++    memcpy(hdr, out, sizeof(*hdr));
++    return 0;
++}
++
++static bool has_arg(const char *args, const char *key)
++{
++    size_t len = strlen(key);
++
++    while (*args) {
++        while (*args == ' ')
++            args++;
++        const char *end = args;
++        while (*end && *end != ' ')
++            end++;
++        if ((size_t)(end - args) >= len && !memcmp(args, key, len) &&
++            (args + len == end || args[len] == '='))
++            return true;
++        args = end;
++    }
++    return false;
++}
++
++static bool has_word(const char *args, const char *word)
++{
++    size_t len = strlen(word);
++
++    while (*args) {
++        while (*args == ' ')
++            args++;
++        const char *end = args;
++        while (*end && *end != ' ')
++            end++;
++        if ((size_t)(end - args) == len && !memcmp(args, word, len))
++            return true;
++        args = end;
++    }
++    return false;
++}
++
++static void add_arg(char *args, const char *arg)
++{
++    size_t len = strlen(args);
++
++    if (len)
++        args[len++] = ' ';
++    strcpy(args + len, arg);
++}
++
++/*
++ * The entry's options plus what describes this boot path (what the host
++ * script after-jump.sh appended): a key the entry sets is left alone.
++ */
++static int make_bootargs(char *out, const char *options, bool smp)
++{
++    static const char *const path_args[] = {
++        "apple_wdt.cold_restart=0",
++        "apple_pmgr.kexec_keep_on=1",
++        "apple_boot.deferred_async=1",
++        "pcie_apple_h9p.ans_boot_mode=full-cycle",
++        "linux_a9.entry=ios-warm",
++        "nokaslr",
++    };
++    char key[64];
++
++    if (strlen(options) + 256 > MAX_BOOTARGS)
++        return fail("the entry's options are too long\n");
++    strcpy(out, options);
++    for (size_t i = 0; i < ARRAY_SIZE(path_args); i++) {
++        const char *eq = strchr(path_args[i], '=');
++        size_t len = eq ? (size_t)(eq - path_args[i]) : strlen(path_args[i]);
++        memcpy(key, path_args[i], len);
++        key[len] = 0;
++        if (!has_arg(out, key))
++            add_arg(out, path_args[i]);
++    }
++    if (!smp && !has_arg(out, "nr_cpus"))
++        add_arg(out, "nr_cpus=1");
++
++    /* The Python loader's checks on the result. */
++    if (!has_word(out, "nokaslr") || (!smp && !has_word(out, "nr_cpus=1")))
++        return fail("C* requires nokaslr, and nr_cpus=1 unless the boot is two-core\n");
++    if (smp && has_word(out, "nr_cpus=1"))
++        return fail("two-core boot still has nr_cpus=1 in the boot arguments\n");
++    return 0;
++}
++
++static int prop_is(const void *fdt, int node, const char *name, const void *want, int want_len)
++{
++    int len;
++    const void *got = fdt_getprop(fdt, node, name, &len);
++
++    if (!got || len != want_len || memcmp(got, want, len))
++        return fail("final FDT /chosen %s is missing or wrong\n", name);
++    return 0;
++}
++
++static int prop_is_u64(const void *fdt, int node, const char *name, u64 want)
++{
++    fdt64_t value = cpu_to_fdt64(want);
++
++    if (prop_is(fdt, node, name, &value, sizeof(value)))
++        return -1;
++    printf("CSTAR-LDR fdt %s = %#lx\n", name, want);
++    return 0;
++}
++
++/* The Python loader's read-back of the final tree. */
++static int verify_fdt(const struct state *s, u64 fdt_max, u64 initrd_len, bool smp)
++{
++    const struct cstar_region *r = s->plan.r;
++    const struct warm_cstar_entry *e = &s->regs;
++    const void *fdt = (const void *)r[CSTAR_R_FDT].pa;
++    bool self = false, initrd = !initrd_len;
++
++    if (fdt_check_header(fdt) || fdt_totalsize(fdt) != fdt_max)
++        return fail("final FDT header or totalsize is wrong (expected %#lx)\n", fdt_max);
++    int node = fdt_path_offset(fdt, "/chosen");
++    if (node < 0)
++        return fail("final FDT has no /chosen\n");
++
++    fdt64_t keep[2] = {cpu_to_fdt64(r[CSTAR_R_BITMAP].pa), cpu_to_fdt64(s->keep.len)};
++    if (prop_is_u64(fdt, node, "apple,cstar-ttbr1", e->ttbr1) ||
++        prop_is_u64(fdt, node, "apple,cstar-tcr", e->tcr) ||
++        prop_is_u64(fdt, node, "apple,cstar-sctlr", e->sctlr | WARM_CSTAR_MCI) ||
++        prop_is_u64(fdt, node, "apple,cstar-vbar", e->vbar) ||
++        prop_is_u64(fdt, node, "apple,cstar-phys-base", e->phys_base) ||
++        prop_is_u64(fdt, node, "apple,cstar-mem-size", e->mem_size) ||
++        prop_is(fdt, node, "apple,cstar-keep-bitmap", keep, sizeof(keep)))
++        return -1;
++    if (initrd_len &&
++        (prop_is_u64(fdt, node, "linux,initrd-start", r[CSTAR_R_INITRD].pa) ||
++         prop_is_u64(fdt, node, "linux,initrd-end", r[CSTAR_R_INITRD].pa + initrd_len)))
++        return -1;
++
++    int len;
++    const char *args = fdt_getprop(fdt, node, "bootargs", &len);
++    if (!args || len <= 0 || args[len - 1] || !has_word(args, "nokaslr") ||
++        (!smp && !has_word(args, "nr_cpus=1")))
++        return fail("final FDT bootargs lost nokaslr or nr_cpus=1\n");
++
++    for (int i = 0; i < fdt_num_mem_rsv(fdt); i++) {
++        u64 address, size;
++        if (fdt_get_mem_rsv(fdt, i, &address, &size))
++            return fail("final FDT reservation %d is unreadable\n", i);
++        if (address == r[CSTAR_R_FDT].pa && size == fdt_max)
++            self = true;
++        if (address == r[CSTAR_R_INITRD].pa && size == initrd_len)
++            initrd = true;
++        static const int unreserved[] = {CSTAR_R_KERNEL, CSTAR_R_BITMAP};
++        for (size_t j = 0; j < ARRAY_SIZE(unreserved); j++) {
++            int id = unreserved[j];
++            if (address < r[id].pa + r[id].size && r[id].pa < address + size)
++                return fail("FDT reservation %#lx+%#lx overlaps %s\n", address, size,
++                            cstar_region_name[id]);
++        }
++    }
++    if (!self || !initrd)
++        return fail("final FDT does not reserve itself and the initramfs\n");
++    for (int id = 0; id < CSTAR_R_COUNT; id++)
++        if (cstar_plan_check(&s->plan, id, r[id].pa, r[id].size))
++            return -1;
++    return 0;
++}
++
++static int boot_entry(struct state *s, const char *id_arg)
++{
++    static char id[MAX_NAME], bootargs[MAX_BOOTARGS];
++    struct cstar_region *r = s->plan.r;
++    struct entry_sizes sz;
++    struct kernel_header hdr;
++    struct boot_files files;
++    bool gz;
++
++    /* Which entry. */
++    if (id_arg) {
++        if (strlen(id_arg) >= MAX_NAME)
++            return fail("entry id too long\n");
++        strcpy(id, id_arg);
++    } else {
++        int n = rust_boot_entry_pick(NULL, id, sizeof(id));
++        if (n < 0)
++            return fail("the boot entries cannot be read\n");
++        if (n == 0)
++            return fail("no boot entry on this disk is built for entry from iOS\n");
++        if (n > 1)
++            return fail("%d entries can boot and none is marked default; "
++                        "this build has no menu to choose from\n", n);
++    }
++    printf("CSTAR-LDR entry %s\n", id);
++
++    /* Sizes, and the Image header for the kernel's size in memory. */
++    u8 *head = malloc(HEAD_SIZE);
++    if (!head)
++        return fail("no memory for the kernel file's start\n");
++    int ret = rust_boot_entry_probe(id, NULL, head, HEAD_SIZE, &sz);
++    if (!ret)
++        ret = kernel_header(head, sz.head, &gz, &hdr);
++    free(head);
++    if (ret)
++        return -1;
++    if (hdr.magic != ARM64_MAGIC || hdr.text_offset || !hdr.image_size)
++        return fail("kernel is not an arm64 Image with text_offset 0\n");
++    if (!sz.devicetree)
++        return fail("the entry has no device tree\n");
++
++    u64 fdt_max = cstar_fdt_max(sz.devicetree);
++    struct cstar_sizes sizes = {
++        .kernel = ALIGN_UP(hdr.image_size, CSTAR_SZ_2M),
++        .initrd = sz.initrd,
++        .fdt = fdt_max,
++        .gz = gz ? sz.kernel : 0,
++        .dtb = sz.devicetree,
++    };
++    if (!gz && sz.kernel > sizes.kernel)
++        return fail("kernel Image is larger than its image_size\n");
++    if (cstar_plan_build(&s->plan, &s->keep, CSTAR_SEARCH_BASE, &sizes))
++        return -1;
++
++    /* Files from the disk straight into their regions. */
++    int kernel_file = gz ? CSTAR_R_GZ : CSTAR_R_KERNEL;
++    struct boot_dest dests[3] = {
++        {(void *)r[kernel_file].pa, r[kernel_file].size},
++        {(void *)r[CSTAR_R_INITRD].pa, r[CSTAR_R_INITRD].size},
++        {(void *)r[CSTAR_R_DTB].pa, r[CSTAR_R_DTB].size},
++    };
++    if (cstar_plan_check(&s->plan, kernel_file, r[kernel_file].pa, sz.kernel) ||
++        cstar_plan_check(&s->plan, CSTAR_R_INITRD, r[CSTAR_R_INITRD].pa, sz.initrd) ||
++        cstar_plan_check(&s->plan, CSTAR_R_DTB, r[CSTAR_R_DTB].pa, sz.devicetree))
++        return -1;
++    if (rust_boot_entry_load_into(id, NULL, dests, &files) < 0)
++        return -1;
++    if (files.kernel_size != sz.kernel || files.initrd_size != sz.initrd ||
++        files.devicetree_size != sz.devicetree)
++        return fail("a file of the entry changed size while it was read\n");
++    /* Everything is in memory.  The kernel starts the disk again itself. */
++    main_storage_shutdown();
++    s->storage_down = true;
++
++    /* Two cores only if the loader handed CPU1 over and the entry allows it. */
++    bool smp = smp_is_alive(1) && !has_word(files.options, "nr_cpus=1");
++    if (smp_is_alive(1) && !smp)
++        printf("CSTAR-LDR CPU1 was handed over but the entry says nr_cpus=1: it stays parked\n");
++    if (make_bootargs(bootargs, files.options, smp))
++        return -1;
++    if (kboot_set_chosen("bootargs", bootargs) < 0 ||
++        kboot_set_chosen("linux,booted-from-kexec", "") < 0 ||
++        kboot_set_chosen("linux,booted-from-ios", "") < 0)
++        return fail("could not set /chosen\n");
++    printf("CSTAR-LDR bootargs \"%s\"\n", bootargs);
++
++    u64 bitmap_pa = r[CSTAR_R_BITMAP].pa;
++    if (cstar_plan_check(&s->plan, CSTAR_R_BITMAP, bitmap_pa, s->keep.len))
++        return -1;
++    memcpy((void *)bitmap_pa, s->keep.bits, s->keep.len);
++    if (memcmp((void *)bitmap_pa, s->keep.bits, s->keep.len))
++        return fail("keep bitmap readback mismatch\n");
++    if (sz.initrd)
++        kboot_set_initrd((void *)r[CSTAR_R_INITRD].pa, sz.initrd);
++
++    if (smp) {
++        /* CPU1 must be in the spin table before the device tree is prepared,
++         * so that its release address is filled in. */
++        printf("CSTAR-LDR starting CPU1 in WFE spin-table mode\n");
++        smp_set_wfe_mode(true);
++        smp_start_secondaries();
++        if (!smp_is_alive(1))
++            return fail("CPU1 did not reach the m1n1 spin table; refusing a two-core boot\n");
++    } else {
++        printf("CSTAR-LDR CPU0 only: no cpufreq, no secondaries\n");
++    }
++    if (kboot_prepare_dt((void *)r[CSTAR_R_DTB].pa))
++        return fail("kboot_prepare_dt failed\n");
++
++    u64 kernel_pa = r[CSTAR_R_KERNEL].pa;
++    u64 image_len = sz.kernel;
++    if (gz) {
++        unsigned int dest_len = r[CSTAR_R_KERNEL].size, source_len = sz.kernel;
++        if (cstar_plan_check(&s->plan, CSTAR_R_KERNEL, kernel_pa, r[CSTAR_R_KERNEL].size))
++            return -1;
++        u64 start = get_ticks();
++        ret = tinf_gzip_uncompress((void *)kernel_pa, &dest_len, (void *)r[CSTAR_R_GZ].pa,
++                                   &source_len);
++        if (ret != TINF_OK)
++            return fail("kernel decompression failed (%d)\n", ret);
++        image_len = dest_len;
++        printf("CSTAR-LDR kernel %zu bytes unpacked to %lu in %lu ms\n", sz.kernel, image_len,
++               ticks_to_msecs(get_ticks() - start));
++    }
++    const struct kernel_header *live = (const void *)kernel_pa;
++    if (image_len < sizeof(*live) || live->magic != ARM64_MAGIC || live->text_offset ||
++        live->image_size < image_len || live->image_size != hdr.image_size)
++        return fail("unpacked kernel is not the arm64 Image the plan was made for\n");
++    dc_cvau_range((void *)kernel_pa, image_len);
++    ic_ivau_range((void *)kernel_pa, image_len);
++
++    u64 result = kboot_cstar_k2_finalize(r[CSTAR_R_FDT].pa, fdt_max, bitmap_pa, s->keep.len);
++    if (result)
++        return fail("the C* contract was refused: kboot_cstar_k2_finalize error %lu\n", result);
++    if (verify_fdt(s, fdt_max, sz.initrd, smp))
++        return -1;
++
++    printf("CSTAR-LDR READY kernel=%#lx fdt=%#lx initrd=%#lx bitmap=%#lx+%#lx root=%#lx\n",
++           kernel_pa, r[CSTAR_R_FDT].pa, r[CSTAR_R_INITRD].pa, bitmap_pa, s->keep.len,
++           s->xnu.root);
++    return kboot_boot((void *)kernel_pa);
++}
++
++int cstar_boot_entry(const char *id, u64 flags)
++{
++    static struct state s;
++
++    if (flags & ~CSTAR_BOOT_STORAGE_UP)
++        return fail("unsupported flags %#lx\n", flags);
++    if (s.keep.bits)
++        free(s.keep.bits);
++    memset(&s, 0, sizeof(s));
++
++    /* Read-only checks of the inherited machine first: a refusal here has
++     * touched no hardware. */
++    if (check_entry(&s) || build_keep(&s))
++        return -1;
++
++    if (!(flags & CSTAR_BOOT_STORAGE_UP) && !main_storage_init())
++        return fail("the internal disk did not start\n");
++    int ret = boot_entry(&s, id);
++    /* Also after a failure: the port is then in the one state a later start
++     * expects, whatever was reached. */
++    if (!s.storage_down)
++        main_storage_shutdown();
++    return ret;
++}
++
++#else
++
++int cstar_boot_entry(const char *id, u64 flags)
++{
++    UNUSED(id);
++    UNUSED(flags);
++    printf("CSTAR-LDR: not supported in this build\n");
++    return -1;
++}
++
++u64 cstar_plan_only(u64 kernel, u64 initrd, u64 fdt, u64 gz, u64 dtb, u64 search_base)
++{
++    UNUSED(kernel);
++    UNUSED(initrd);
++    UNUSED(fdt);
++    UNUSED(gz);
++    UNUSED(dtb);
++    UNUSED(search_base);
++    return ~0ULL;
++}
++
++#endif
+diff --git a/src/cstar_loader.h b/src/cstar_loader.h
+new file mode 100644
+index 0000000..7282821
+--- /dev/null
++++ b/src/cstar_loader.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef CSTAR_LOADER_H
++#define CSTAR_LOADER_H
++
++#include "types.h"
++
++/* Main storage is already up; do not start it (it is still shut down at the end). */
++#define CSTAR_BOOT_STORAGE_UP BIT(0)
++
++/* What cstar_plan_only() found, for a host to compare with its own plan
++ * (linux-a9 scripts/kpp/cstar-k2-loader.py, CSTAR_COMPARE_C=1).  The host
++ * reads it at the symbol's address. */
++struct cstar_plan_report {
++    u64 magic; /* "CSTARPLN" */
++    u64 status;
++    u64 slide, root, image_lo, image_hi;
++    u64 keep_pages, runs, largest, largest_at;
++    u64 bitmap_pa, bitmap_len;
++    u64 region[7][2];
++};
++
++/*
++ * Boots a boot entry of the internal disk as a kernel that keeps the page
++ * tables of the OS m1n1 was entered from.  id NULL: the entry that needs no
++ * choice.  Returns 0 with the kernel set up as the next stage, -1 with the
++ * reason on the console and nothing of the previous OS overwritten.
++ */
++int cstar_boot_entry(const char *id, u64 flags);
++
++/* Builds the keep bitmap and the placement plan for the given sizes and
++ * fills cstar_plan_report.  Writes only m1n1's own heap. */
++u64 cstar_plan_only(u64 kernel, u64 initrd, u64 fdt, u64 gz, u64 dtb, u64 search_base);
++
++#endif
+diff --git a/src/cstar_plan.c b/src/cstar_plan.c
+new file mode 100644
+index 0000000..ccf2b4e
+--- /dev/null
++++ b/src/cstar_plan.c
+@@ -0,0 +1,409 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "cstar_plan.h"
++
++#ifndef CSTAR_HOST
++#include "utils.h"
++#endif
++
++#include "cstar_xnu_20h350.h"
++
++#define PAGE     CSTAR_PAGE
++#define NSEGS    (sizeof(cstar_xnu_segs) / sizeof(cstar_xnu_segs[0]))
++#define XNU_SLOT(i) ((i) == 0 || (i) == 4 || (i) == 7)
++
++#define fail(...)                                                                                  \
++    ({                                                                                             \
++        printf("CSTAR-LDR ABORT: " __VA_ARGS__);                                                   \
++        -1;                                                                                        \
++    })
++
++const char *const cstar_region_name[CSTAR_R_COUNT] = {"kernel", "initrd", "fdt",    "bitmap",
++                                                      "gz",     "dtb",    "strings"};
++
++static u64 align_up(u64 value, u64 align)
++{
++    return (value + align - 1) & ~(align - 1);
++}
++
++static u32 crc32(const u8 *data, u32 len)
++{
++    u32 crc = ~0u;
++    for (u32 i = 0; i < len; i++) {
++        crc ^= data[i];
++        for (int bit = 0; bit < 8; bit++)
++            crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
++    }
++    return ~crc;
++}
++
++/* Keep */
++
++u64 cstar_keep_len(u64 size)
++{
++    u64 pages = (size + PAGE - 1) / PAGE;
++    return align_up((pages + 7) / 8, PAGE);
++}
++
++int cstar_keep_init(struct cstar_keep *k, u64 base, u64 size, u8 *bits)
++{
++    if (!size || base + size < base || (base & (PAGE - 1)))
++        return fail("DRAM window %#lx+%#lx is not usable\n", (unsigned long)base,
++                    (unsigned long)size);
++    k->base = base;
++    k->size = size;
++    k->pages = (size + PAGE - 1) / PAGE;
++    k->len = cstar_keep_len(size);
++    k->bits = bits;
++    memset(bits, 0, k->len);
++    return 0;
++}
++
++bool cstar_keep_inside(const struct cstar_keep *k, u64 pa, u64 len)
++{
++    return k->base <= pa && pa + len >= pa && pa + len <= k->base + k->size;
++}
++
++static int keep_mark(struct cstar_keep *k, u64 pa, const char *what, const char *name)
++{
++    if ((pa & (PAGE - 1)) || !cstar_keep_inside(k, pa, PAGE))
++        return fail("%s%s %#lx is not a page inside the DRAM window\n", what, name,
++                    (unsigned long)pa);
++    u64 index = (pa - k->base) / PAGE;
++    k->bits[index >> 3] |= 1 << (index & 7);
++    return 0;
++}
++
++bool cstar_keep_test(const struct cstar_keep *k, u64 pa)
++{
++    u64 index = (pa - k->base) / PAGE;
++    return k->bits[index >> 3] & (1 << (index & 7));
++}
++
++bool cstar_keep_first(const struct cstar_keep *k, u64 start, u64 len, u64 *hit)
++{
++    for (u64 pa = start & ~(PAGE - 1); pa < start + len; pa += PAGE) {
++        if (cstar_keep_test(k, pa)) {
++            if (hit)
++                *hit = pa;
++            return true;
++        }
++    }
++    return false;
++}
++
++void cstar_keep_stats(const struct cstar_keep *k, u64 *keep_pages, u32 *runs, u64 *largest,
++                      u64 *where)
++{
++    u64 keep = 0, free = 0, best = 0, best_at = 0;
++    u32 nruns = 0;
++    bool previous = false;
++
++    for (u64 index = 0; index <= k->pages; index++) {
++        bool bit = index < k->pages && (k->bits[index >> 3] & (1 << (index & 7)));
++        if (bit) {
++            keep++;
++            nruns += !previous;
++            free = 0;
++        } else if (index < k->pages) {
++            free++;
++            if (free > best) {
++                best = free;
++                best_at = index - free + 1;
++            }
++        }
++        previous = bit;
++    }
++    *keep_pages = keep;
++    *runs = nruns;
++    *largest = best * PAGE;
++    *where = k->base + best_at * PAGE;
++}
++
++/* Translation through the inherited root */
++
++struct walk {
++    const struct cstar_keep *k;
++    u64 slots[8];
++};
++
++/* 0 = mapped, 1 = not mapped, -1 = a table lies outside the window. */
++static int translate(const struct walk *w, u64 va, u64 *pa)
++{
++    u64 l1 = w->slots[(va >> 36) & 7];
++    if ((l1 & 3) != 3)
++        return 1;
++    /* Every L2 and L3 table under the root was marked, so it is in the window. */
++    u64 l2 = cstar_page(l1 & CSTAR_ADDR_MASK)[(va >> 25) & 0x7ff];
++    if ((l2 & 3) == 1) {
++        *pa = (l2 & 0x0000fffffe000000ULL) | (va & 0x1ffffff);
++        return 0;
++    }
++    if ((l2 & 3) != 3)
++        return 1;
++    if (!cstar_keep_inside(w->k, l2 & CSTAR_ADDR_MASK, PAGE))
++        return -1;
++    u64 l3 = cstar_page(l2 & CSTAR_ADDR_MASK)[(va >> 14) & 0x7ff];
++    if ((l3 & 3) != 3)
++        return 1;
++    *pa = (l3 & CSTAR_ADDR_MASK) | (va & (PAGE - 1));
++    return 0;
++}
++
++/* Does the anchor segment's first 32 bytes match at this slide? */
++static bool anchor_matches(const struct walk *w, const struct cstar_seg *seg, u64 slide, u64 *where)
++{
++    u8 bytes[32];
++    u64 pa;
++
++    if (translate(w, seg->vmaddr + slide, &pa) != 0)
++        return false;
++    /* A wrong slide can land on a device mapping; never read outside DRAM. */
++    if (!cstar_keep_inside(w->k, pa, sizeof(bytes)))
++        return false;
++    cstar_read(pa, bytes, sizeof(bytes));
++    if (where)
++        *where = pa;
++    return crc32(bytes, sizeof(bytes)) == seg->anchor_crc;
++}
++
++static bool anchors_match(const struct walk *w, u64 slide)
++{
++    u32 verified = 0;
++    for (u32 i = 0; i < NSEGS; i++) {
++        if (!cstar_xnu_segs[i].anchor)
++            continue;
++        if (!anchor_matches(w, &cstar_xnu_segs[i], slide, NULL))
++            return false;
++        verified++;
++    }
++    return verified >= 3;
++}
++
++static int find_slide(const struct walk *w, u64 *slide)
++{
++    u32 found = 0;
++    for (u64 s = 0; s < CSTAR_SLIDE_LIMIT; s += PAGE) {
++        if (!anchors_match(w, s))
++            continue;
++        if (!found++)
++            *slide = s;
++    }
++    if (found != 1)
++        return fail("%u slides match the pinned XNU build, expected one\n", found);
++    return 0;
++}
++
++/*
++ * Mark the root page, every table page under root slots 0, 4 and 7, and every
++ * mapped page of every XNU segment.  Reads only.
++ */
++int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct cstar_xnu *out)
++{
++    struct walk w = {.k = k};
++
++    if (((tcr >> 16) & 0x3f) != 25 || ((tcr >> 30) & 3) != 1)
++        return fail("TCR_EL1 %#lx is not XNU's 39-bit/16K TTBR1 regime\n", (unsigned long)tcr);
++
++    /* 1. Root page and every table page under root slots 0, 4, 7. */
++    u64 root = ttbr1 & CSTAR_ADDR_MASK;
++    if (keep_mark(k, root, "TTBR1 root", ""))
++        return -1;
++    memcpy(w.slots, cstar_page(root), sizeof(w.slots));
++    out->l2_tables = out->l3_tables = 0;
++    for (u32 index = 0; index < 8; index++) {
++        u64 desc = w.slots[index];
++        printf("CSTAR-LDR root slot %u = %#018lx\n", index, (unsigned long)desc);
++        if (!XNU_SLOT(index)) {
++            if (desc)
++                return fail("root slot %u is not empty (%#lx); Linux needs slots 1, 5, 6\n", index,
++                            (unsigned long)desc);
++            continue;
++        }
++        if ((desc & 3) != 3)
++            return fail("root slot %u is not a table descriptor (%#lx)\n", index,
++                        (unsigned long)desc);
++        u64 l2 = desc & CSTAR_ADDR_MASK;
++        if (keep_mark(k, l2, "L2 table", ""))
++            return -1;
++        out->l2_tables++;
++        const u64 *table = cstar_page(l2);
++        for (u32 i = 0; i < 2048; i++) {
++            if ((table[i] & 3) != 3)
++                continue;
++            if (keep_mark(k, table[i] & CSTAR_ADDR_MASK, "L3 table", ""))
++                return -1;
++            out->l3_tables++;
++        }
++    }
++
++    if (slide == CSTAR_NO_SLIDE) {
++        if (find_slide(&w, &slide))
++            return -1;
++        printf("CSTAR-LDR XNU slide %#lx found from the anchors\n", (unsigned long)slide);
++    }
++    if (slide >= CSTAR_SLIDE_LIMIT || (slide & (PAGE - 1)))
++        return fail("XNU slide %#lx is not a plausible 16K-aligned slide\n", (unsigned long)slide);
++
++    /* 2. Every page of every live segment, through the exact inherited root. */
++    u64 image_lo = ~0ULL, image_hi = 0;
++    for (u32 i = 0; i < NSEGS; i++) {
++        const struct cstar_seg *seg = &cstar_xnu_segs[i];
++        u64 start = seg->vmaddr & ~(PAGE - 1);
++        u64 end = align_up(seg->vmaddr + seg->vmsize, PAGE);
++        u64 mapped = 0;
++        for (u64 va = start; va < end; va += PAGE) {
++            u64 pa;
++            int ret = translate(&w, va + slide, &pa);
++            if (ret < 0)
++                return fail("XNU VA %#lx: table outside the DRAM window\n",
++                            (unsigned long)(va + slide));
++            if (ret) {
++                if (seg->required)
++                    return fail("XNU VA %#lx (%s) is not mapped\n", (unsigned long)(va + slide),
++                                seg->name);
++                continue;
++            }
++            pa &= ~(PAGE - 1);
++            if (keep_mark(k, pa, "XNU page of ", seg->name))
++                return -1;
++            if (pa < image_lo)
++                image_lo = pa;
++            if (pa + PAGE > image_hi)
++                image_hi = pa + PAGE;
++            mapped++;
++        }
++        printf("CSTAR-LDR XNU segment %s: %lu/%lu pages mapped\n", seg->name,
++               (unsigned long)mapped, (unsigned long)((end - start) / PAGE));
++    }
++
++    /* 3. Independent anchors against the pinned build. */
++    u32 verified = 0;
++    for (u32 i = 0; i < NSEGS; i++) {
++        const struct cstar_seg *seg = &cstar_xnu_segs[i];
++        u64 pa = 0;
++        if (!seg->anchor)
++            continue;
++        if (!anchor_matches(&w, seg, slide, &pa))
++            return fail("live XNU anchor %s at VA %#lx/PA %#lx does not match the pinned build\n",
++                        seg->name, (unsigned long)(seg->vmaddr + slide), (unsigned long)pa);
++        printf("CSTAR-LDR XNU anchor %s VA=%#lx PA=%#lx verified\n", seg->name,
++               (unsigned long)(seg->vmaddr + slide), (unsigned long)pa);
++        verified++;
++    }
++    if (verified < 3)
++        return fail("only %u live XNU anchors verified\n", verified);
++    if (image_hi == 0)
++        return fail("no XNU page is mapped\n");
++
++    out->slide = slide;
++    out->root = root;
++    out->image_lo = image_lo;
++    out->image_hi = image_hi;
++    printf("CSTAR-LDR keep: image pages span %#lx..%#lx, root %#lx, %u L2 + %u L3 table pages, "
++           "slide %#lx\n",
++           (unsigned long)image_lo, (unsigned long)image_hi, (unsigned long)root, out->l2_tables,
++           out->l3_tables, (unsigned long)slide);
++    return 0;
++}
++
++/* XNU's own boot_args lie between its image and its root page. */
++int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi)
++{
++    struct {
++        u16 rev, ver;
++        u32 pad;
++        u64 virt, phys, size, top;
++    } ba;
++    u64 end = hi < lo + (64ULL << 20) ? hi : lo + (64ULL << 20);
++
++    /* boot_args is only 8-byte aligned, not page aligned. */
++    for (u64 pa = align_up(lo, 8); pa + 40 <= end; pa += 8) {
++        const u16 *head = (const u16 *)((const u8 *)cstar_page(pa & ~(PAGE - 1)) +
++                                        (pa & (PAGE - 1)));
++        if (head[1] != 2 || head[0] < 1 || head[0] > 3)
++            continue;
++        cstar_read(pa, &ba, 40);
++        if (ba.phys != phys_base || (ba.virt >> 36) != 0xfffffff || !ba.size ||
++            (ba.size % PAGE) || ba.top < lo || ba.top > phys_base + ba.size)
++            continue;
++        if (ba.size != mem_size)
++            return fail("XNU boot_args at %#lx say memSize %#lx, m1n1 was given %#lx\n",
++                        (unsigned long)pa, (unsigned long)ba.size, (unsigned long)mem_size);
++        printf("CSTAR-LDR window confirmed by XNU boot_args at %#lx: physBase %#lx memSize %#lx "
++               "topOfKernelData %#lx\n",
++               (unsigned long)pa, (unsigned long)ba.phys, (unsigned long)ba.size,
++               (unsigned long)ba.top);
++        return 0;
++    }
++    return fail("XNU boot_args not found in %#lx..%#lx; refusing synthetic window values\n",
++                (unsigned long)lo, (unsigned long)end);
++}
++
++/* Placement.  Regions the loader may write; nothing else is ever written. */
++
++static int place(struct cstar_plan *p, enum cstar_region_id id, u64 size, u64 align, u64 no_cross)
++{
++    const struct cstar_keep *k = p->keep;
++    u64 limit = k->base + k->size;
++    u64 pa = align_up(p->cursor, align);
++
++    size = align_up(size, PAGE);
++    while (pa + size <= limit) {
++        u64 hit, clash = 0;
++        if (cstar_keep_first(k, pa, size, &hit)) {
++            pa = align_up(hit + PAGE, align);
++            continue;
++        }
++        for (u32 i = 0; i < CSTAR_R_COUNT; i++) {
++            const struct cstar_region *r = &p->r[i];
++            if (r->placed && pa < r->pa + r->size && r->pa < pa + size && r->pa + r->size > clash)
++                clash = r->pa + r->size;
++        }
++        if (clash) {
++            pa = align_up(clash, align);
++            continue;
++        }
++        if (no_cross && pa / no_cross != (pa + size - 1) / no_cross) {
++            pa = align_up(pa + 1, no_cross);
++            continue;
++        }
++        p->r[id].pa = pa;
++        p->r[id].size = size;
++        p->r[id].placed = 1;
++        printf("CSTAR-LDR place %-8s %#lx..%#lx\n", cstar_region_name[id], (unsigned long)pa,
++               (unsigned long)(pa + size));
++        return 0;
++    }
++    return fail("no free run of %#lx bytes for %s in the DRAM window\n", (unsigned long)size,
++                cstar_region_name[id]);
++}
++
++int cstar_plan_build(struct cstar_plan *p, const struct cstar_keep *k, u64 search_base,
++                     const struct cstar_sizes *sizes)
++{
++    memset(p, 0, sizeof(*p));
++    p->keep = k;
++    p->cursor = cstar_keep_inside(k, search_base, PAGE) ? search_base : k->base;
++
++    if (place(p, CSTAR_R_KERNEL, sizes->kernel, CSTAR_SZ_2M, 0) ||
++        place(p, CSTAR_R_INITRD, sizes->initrd, 0x10000, 0) ||
++        place(p, CSTAR_R_FDT, sizes->fdt, PAGE, CSTAR_SZ_2M) ||
++        place(p, CSTAR_R_BITMAP, k->len, PAGE, 0) || place(p, CSTAR_R_GZ, sizes->gz, PAGE, 0) ||
++        place(p, CSTAR_R_DTB, sizes->dtb, PAGE, 0) || place(p, CSTAR_R_STRINGS, PAGE, PAGE, 0))
++        return -1;
++    return 0;
++}
++
++int cstar_plan_check(const struct cstar_plan *p, enum cstar_region_id id, u64 pa, u64 len)
++{
++    const struct cstar_region *r = &p->r[id];
++
++    if (!r->placed || pa < r->pa || pa + len < pa || pa + len > r->pa + r->size)
++        return fail("write %#lx+%#lx escapes region %s\n", (unsigned long)pa, (unsigned long)len,
++                    cstar_region_name[id]);
++    if (!cstar_keep_inside(p->keep, pa, len) || cstar_keep_first(p->keep, pa, len, NULL))
++        return fail("write %#lx+%#lx would touch a keep page\n", (unsigned long)pa,
++                    (unsigned long)len);
++    return 0;
++}
+diff --git a/src/cstar_plan.h b/src/cstar_plan.h
+new file mode 100644
+index 0000000..0ba62b0
+--- /dev/null
++++ b/src/cstar_plan.h
+@@ -0,0 +1,121 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef CSTAR_PLAN_H
++#define CSTAR_PLAN_H
++
++/*
++ * Keep bitmap and placement plan for a kernel that runs under the page tables
++ * of the OS m1n1 was entered from (C*).  Pure logic: it reads memory through
++ * cstar_page()/cstar_read() and writes only into buffers it is handed, so the
++ * same file runs in m1n1 and in a host program.
++ *
++ * Reference: linux-a9 scripts/kpp/cstar-k2-loader.py (Keep, build_keep,
++ * confirm_boot_args, Plan, make_plan).  Every check there has its line here;
++ * keep the two in step.
++ */
++
++#ifdef CSTAR_HOST
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++#else
++#include "types.h"
++
++#include <string.h>
++#endif
++
++#define CSTAR_PAGE          0x4000ULL
++#define CSTAR_SZ_2M         0x200000ULL
++#define CSTAR_ADDR_MASK     0x0000ffffffffc000ULL
++#define CSTAR_MAX_KEEP_RUNS 3900 /* the kernel reserves each run; its table holds 4096 */
++#define CSTAR_SEARCH_BASE   0x810000000ULL
++#define CSTAR_SLIDE_LIMIT   0x40000000ULL
++#define CSTAR_NO_SLIDE      (~0ULL)
++
++struct cstar_seg {
++    const char *name;
++    u64 vmaddr;
++    u64 vmsize;
++    u8 required;    /* every page must be mapped */
++    u8 anchor;      /* first 32 bytes are compared with the pinned build */
++    u32 anchor_crc; /* CRC-32 of those bytes */
++};
++
++/* Keep set of the DRAM window, one bit per 16K page, LSB first. */
++struct cstar_keep {
++    u64 base, size, pages, len;
++    u8 *bits; /* len bytes, zeroed by cstar_keep_init() */
++};
++
++struct cstar_xnu {
++    u64 slide, root;
++    u64 image_lo, image_hi;
++    u32 l2_tables, l3_tables;
++};
++
++enum cstar_region_id {
++    CSTAR_R_KERNEL,
++    CSTAR_R_INITRD,
++    CSTAR_R_FDT,
++    CSTAR_R_BITMAP,
++    CSTAR_R_GZ,
++    CSTAR_R_DTB,
++    CSTAR_R_STRINGS,
++    CSTAR_R_COUNT,
++};
++
++struct cstar_region {
++    u64 pa, size;
++    u32 placed, pad;
++};
++
++struct cstar_plan {
++    const struct cstar_keep *keep;
++    u64 cursor;
++    struct cstar_region r[CSTAR_R_COUNT];
++};
++
++/* Sizes in bytes as the Python make_plan() takes them. */
++struct cstar_sizes {
++    u64 kernel; /* image_size rounded up to 2 MiB */
++    u64 initrd;
++    u64 fdt; /* cstar_fdt_max(dtb) */
++    u64 gz;
++    u64 dtb;
++};
++
++extern const char *const cstar_region_name[CSTAR_R_COUNT];
++
++/* Memory access, supplied by the user of this file.  cstar_page() returns the
++ * 16K page at a page-aligned address; both are only called for addresses the
++ * caller has checked to lie inside the DRAM window. */
++const u64 *cstar_page(u64 pa);
++void cstar_read(u64 pa, void *dst, u64 len);
++
++u64 cstar_keep_len(u64 size);
++int cstar_keep_init(struct cstar_keep *k, u64 base, u64 size, u8 *bits);
++bool cstar_keep_inside(const struct cstar_keep *k, u64 pa, u64 len);
++bool cstar_keep_test(const struct cstar_keep *k, u64 pa);
++bool cstar_keep_first(const struct cstar_keep *k, u64 start, u64 len, u64 *hit);
++void cstar_keep_stats(const struct cstar_keep *k, u64 *keep_pages, u32 *runs, u64 *largest,
++                      u64 *where);
++
++/* slide == CSTAR_NO_SLIDE: find it (the one slide at which all anchors match). */
++int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct cstar_xnu *out);
++int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi);
++
++static inline u64 cstar_fdt_max(u64 dtb_len)
++{
++    return (dtb_len + 8 * CSTAR_PAGE + CSTAR_PAGE - 1) & ~(CSTAR_PAGE - 1);
++}
++
++int cstar_plan_build(struct cstar_plan *p, const struct cstar_keep *k, u64 search_base,
++                     const struct cstar_sizes *sizes);
++int cstar_plan_check(const struct cstar_plan *p, enum cstar_region_id id, u64 pa, u64 len);
++
++#endif
+diff --git a/src/cstar_xnu_20h350.h b/src/cstar_xnu_20h350.h
+new file mode 100644
+index 0000000..113f9ca
+--- /dev/null
++++ b/src/cstar_xnu_20h350.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: MIT */
++/* Generated by linux-a9 scripts/kpp/gen-cstar-xnu-segments.py from the
++ * iOS 16.7.10 (20H350) iPad6,11/12 kernelcache.  Addresses, sizes and
++ * checksums only.  Do not edit. */
++static const struct cstar_seg cstar_xnu_segs[] = {
++    {"__TEXT", 0xfffffff007004000ULL, 0xb8000ULL, 1, 0, 0x00000000},
++    {"__DATA_CONST", 0xfffffff0070bc000ULL, 0xc0000ULL, 1, 0, 0x00000000},
++    {"__TEXT_EXEC", 0xfffffff00717c000ULL, 0x6b4000ULL, 1, 1, 0x8b3569b2},
++    {"__KLD", 0xfffffff007830000ULL, 0x4000ULL, 0, 0, 0x00000000},
++    {"__LASTDATA_CONST", 0xfffffff007834000ULL, 0x4000ULL, 0, 0, 0x00000000},
++    {"__KLDDATA", 0xfffffff007838000ULL, 0x4000ULL, 0, 0, 0x00000000},
++    {"__DATA", 0xfffffff00783c000ULL, 0xb0000ULL, 0, 0, 0x00000000},
++    {"__BOOTDATA", 0xfffffff0078ec000ULL, 0x40000ULL, 0, 0, 0x00000000},
++    {"__PRELINK_TEXT", 0xfffffff005298000ULL, 0x6b8000ULL, 1, 1, 0x4f13662d},
++    {"__PRELINK_INFO", 0xfffffff007b44000ULL, 0x2c4000ULL, 0, 0, 0x00000000},
++    {"__PLK_TEXT_EXEC", 0xfffffff005950000ULL, 0x137c000ULL, 1, 1, 0xd7a6baa8},
++    {"__PRELINK_DATA", 0xfffffff007a04000ULL, 0x140000ULL, 0, 0, 0x00000000},
++    {"__PLK_DATA_CONST", 0xfffffff006ccc000ULL, 0x338000ULL, 1, 0, 0x00000000},
++    {"__LINKINFO", 0xfffffff00792c000ULL, 0x44000ULL, 0, 0, 0x00000000},
++    {"__LINKEDIT", 0xfffffff007970000ULL, 0x930b0ULL, 0, 0, 0x00000000},
++};
+diff --git a/src/kboot.c b/src/kboot.c
+index cf9509f..1141d5e 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -3286,18 +3286,6 @@ int kboot_prepare_dt(void *fdt)
+ /* C* K2.  warm_cstar_capture (start.S) fills this at the warm entry, before
+  * m1n1 installs its own VBAR or enables its MMU.  The initializer keeps the
+  * record in .data, so the BSS clear cannot erase it. */
+-struct warm_cstar_entry {
+-    u64 magic;
+-    u64 ttbr1;
+-    u64 tcr;
+-    u64 sctlr;
+-    u64 vbar;
+-    u64 captured;
+-    u64 phys_base;
+-    u64 mem_size;
+-};
+-#define WARM_CSTAR_MAGIC 0x324b5241545343ULL /* "CSTARK2" */
+-#define WARM_CSTAR_MCI   (SCTLR_M | SCTLR_C | SCTLR_I)
+ struct warm_cstar_entry warm_cstar_entry ALIGNED(64) = {.magic = WARM_CSTAR_MAGIC};
+ 
+ static bool cstar_keep_test(const u8 *bitmap, u64 base, u64 pa)
+diff --git a/src/kboot.h b/src/kboot.h
+index 5d6dbed..317f884 100644
+--- a/src/kboot.h
++++ b/src/kboot.h
+@@ -27,6 +27,21 @@ int kboot_prepare_dt(void *fdt);
+ int kboot_boot(void *kernel);
+ u64 kboot_cstar_k2_finalize(u64 dt_dst, u64 dt_max, u64 keep_pa, u64 keep_len);
+ 
++/* What the previous OS ran with, captured at the warm entry (start.S). */
++struct warm_cstar_entry {
++    u64 magic;
++    u64 ttbr1;
++    u64 tcr;
++    u64 sctlr;
++    u64 vbar;
++    u64 captured;
++    u64 phys_base;
++    u64 mem_size;
++};
++#define WARM_CSTAR_MAGIC 0x324b5241545343ULL /* "CSTARK2" */
++#define WARM_CSTAR_MCI   (SCTLR_M | SCTLR_C | SCTLR_I)
++extern struct warm_cstar_entry warm_cstar_entry;
++
+ // from rust/usb4.rs
+ u64 rust_usb4_router_uuid(void);
+ 
+diff --git a/src/main.c b/src/main.c
+index ff97416..b6edc10 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -9,6 +9,7 @@
+ #include "aic.h"
+ #include "cpufreq.h"
+ #include "cpu_regs.h"
++#include "cstar_loader.h"
+ #include "display.h"
+ #include "exception.h"
+ #include "fb.h"
+@@ -411,9 +412,34 @@ __attribute__((always_inline)) static inline void warm_chainload_breadcrumb(u32
+     sysop("dsb sy");
+ }
+ 
++#if WARM_AUTOBOOT_SECONDS > 0
++/* Set once when no proxy host opened the port in time: the next pass boots
++ * from the internal disk in place of serving the proxy. */
++static bool warm_autoboot_pending;
++#endif
++
+ static void warm_proxy_run_or_chainload(void)
+ {
++#if WARM_AUTOBOOT_SECONDS > 0
++    int ret;
++    if (warm_autoboot_pending) {
++        /* One attempt.  After a failure the reason stays on the screen and
++         * the proxy is served, so a host can still attach. */
++        warm_autoboot_pending = false;
++        warm_debug_stage(WARM_STAGE_AUTOBOOT, WARM_COLOR_GREEN, 16);
++        printf("WARM: no proxy host within %d s; booting from the internal disk\n",
++               WARM_AUTOBOOT_SECONDS);
++        ret = cstar_boot_entry(NULL, 0) == 0 ? 1 : 0;
++        if (!ret) {
++            warm_debug_stage(WARM_STAGE_ERR_AUTOBOOT, WARM_COLOR_RED, 16);
++            printf("WARM: boot from the internal disk failed; waiting for a proxy host\n");
++        }
++    } else {
++        ret = uartproxy_run(NULL);
++    }
++#else
+     int ret = uartproxy_run(NULL);
++#endif
+ 
+     if (ret <= 0 || !next_stage.entry)
+         return;
+@@ -671,12 +697,19 @@ void m1n1_main(void)
+ 
+     warm_debug_stage(WARM_STAGE_USB_BEGIN, WARM_COLOR_VIOLET, 64);
+     usb_init();
+-    if (!usb_is_ready()) {
++    bool usb_ready = usb_is_ready();
++    if (!usb_ready) {
++#if WARM_AUTOBOOT_SECONDS > 0
++        /* The boot from the internal disk does not need USB. */
++        printf("WARM: USB is not up; going on without a proxy\n");
++#else
+         /* usb.c/usb_dwc2.c leave the more specific failure stage visible. */
+         while (1)
+             sysop("wfi");
++#endif
++    } else {
++        warm_debug_stage(WARM_STAGE_USB_READY, WARM_COLOR_MINT, 64);
+     }
+-    warm_debug_stage(WARM_STAGE_USB_READY, WARM_COLOR_MINT, 64);
+ 
+     /* XNU's retained ADBE pipe scans m1n1's bank-2 canvas.  Clone the live
+      * DART tables, redirect the scanout to bank 0, and use that bank directly
+@@ -688,6 +721,15 @@ void m1n1_main(void)
+         printf("WARM: retained framebuffer unavailable; USB proxy remains active\n");
+     }
+ 
++    /* The previous OS left its watchdog armed (about 60 s).  Until here it
++     * is the way back from a start that hangs before anything can be seen
++     * or reached.  From here on this m1n1 runs for as long as it needs: a
++     * proxy session, or the disk start and the boot from it.  Same call, in
++     * the same MMU-on state, as the one a proxy host issues in its first
++     * session; a host that still issues it writes the same value again. */
++    wdt_disable();
++    warm_debug_stage(WARM_STAGE_WDT_DISABLED, WARM_COLOR_TEAL, 16);
++
+     /* The A7--A11 usb_complex_init() path already allocated and registered
+      * IODEV_USB0.  usb_iodev_init() is the DWC3 fallback and only performs
+      * redundant ADT probes before returning on these devices; avoid those
+@@ -695,7 +737,12 @@ void m1n1_main(void)
+     warm_debug_stage(WARM_STAGE_PROXY_POLL, WARM_COLOR_PINK, 64);
+     m1n1_usb_early_up = true;
+     u32 last_usb_state = 0;
+-    for (int i = 0; i < WARM_PROXY_SECONDS * 100 * 6; i++) {
++#if WARM_AUTOBOOT_SECONDS > 0
++    int poll_limit = usb_ready ? WARM_AUTOBOOT_SECONDS * 100 : 0;
++#else
++    int poll_limit = WARM_PROXY_SECONDS * 100 * 6;
++#endif
++    for (int i = 0; i < poll_limit; i++) {
+         for (int j = 0; j < USB_IODEV_COUNT; j++) {
+             iodev_id_t iodev = IODEV_USB0 + j;
+             if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
+@@ -718,8 +765,12 @@ void m1n1_main(void)
+         }
+         mdelay(10);
+     }
+-    /* no host connected within the expanded window: keep waiting in the
+-     * proxy anyway — there is no fall-back path in this build. */
++    /* No host opened the port in time.  Without WARM_AUTOBOOT_SECONDS:
++     * keep waiting in the proxy.  With it: one boot attempt from the
++     * internal disk first. */
++#if WARM_AUTOBOOT_SECONDS > 0
++    warm_autoboot_pending = true;
++#endif
+     warm_debug_stage(WARM_STAGE_PROXY_HOLD, WARM_COLOR_MAGENTA, 64);
+     while (1) {
+         warm_proxy_run_or_chainload();
+diff --git a/src/proxy.c b/src/proxy.c
+index 3e130d8..4d6dd4d 100644
+--- a/src/proxy.c
++++ b/src/proxy.c
+@@ -5,6 +5,7 @@
+ #include "proxy.h"
+ #include "ans1.h"
+ #include "bootmgr.h"
++#include "cstar_loader.h"
+ #include "cpufreq.h"
+ #include "dapf.h"
+ #include "dart.h"
+@@ -429,6 +430,18 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
+             reply->retval = kboot_set_uboot((void *)request->args[0], (void *)request->args[1]);
+             break;
+ #ifdef WARM_ENTRY
++        /* args: sizes of kernel, initrd, fdt, gz, dtb; search base */
++        case P_KBOOT_CSTAR_PLAN:
++            reply->retval = cstar_plan_only(request->args[0], request->args[1], request->args[2],
++                                            request->args[3], request->args[4], request->args[5]);
++            break;
++        /* args: flags (CSTAR_BOOT_*).  Boots the entry that needs no choice.  On success the
++         * reply goes out, then the kernel runs. */
++        case P_KBOOT_CSTAR_BOOT:
++            if (cstar_boot_entry(NULL, request->args[0]) == 0)
++                return 1;
++            reply->retval = -1;
++            break;
+         case P_KBOOT_CSTAR_K2:
+             reply->retval = kboot_cstar_k2_finalize(request->args[0], request->args[1],
+                                                     request->args[2], request->args[3]);
+diff --git a/src/proxy.h b/src/proxy.h
+index 59feb58..df9573c 100644
+--- a/src/proxy.h
++++ b/src/proxy.h
+@@ -106,6 +106,8 @@ typedef enum {
+     P_KBOOT_PREPARE_DT,
+     P_KBOOT_SET_UBOOT,
+     P_KBOOT_CSTAR_K2, /* 0x705: C* K2 in-window FDT + /chosen contract */
++    P_KBOOT_CSTAR_PLAN, /* 0x706: keep bitmap + plan built here, for comparison; no writes */
++    P_KBOOT_CSTAR_BOOT, /* 0x707: boot an entry of the disk with the on-device C* loader */
+ 
+     P_PMGR_POWER_ENABLE = 0x800, // power/clock management ops
+     P_PMGR_POWER_DISABLE,
+diff --git a/src/warm_debug.h b/src/warm_debug.h
+index 8620d3b..08c02a4 100644
+--- a/src/warm_debug.h
++++ b/src/warm_debug.h
+@@ -44,6 +44,8 @@ enum warm_debug_stage {
+     WARM_STAGE_PROXY_CONNECTED = 0x46,
+     WARM_STAGE_UARTPROXY = 0x47,
+     WARM_STAGE_PROXY_HOLD = 0x48,
++    WARM_STAGE_WDT_DISABLED = 0x49,
++    WARM_STAGE_AUTOBOOT = 0x4a,
+ 
+     WARM_STAGE_DT_ENTER = 0x50,
+     WARM_STAGE_DT_FDT_SIZE_BEGIN = 0x51,
+@@ -70,6 +72,7 @@ enum warm_debug_stage {
+     WARM_STAGE_ERR_EXCEPTION = 0xf0,
+     WARM_STAGE_ERR_MMU_TCR = 0xf1,
+     WARM_STAGE_ERR_MMU_MAIR = 0xf2,
++    WARM_STAGE_ERR_AUTOBOOT = 0xf3,
+ };
+ 
+ enum warm_usb_debug_state {
+-- 
+2.49.0
+

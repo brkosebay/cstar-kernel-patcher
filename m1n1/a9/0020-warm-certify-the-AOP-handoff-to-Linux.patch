@@ -1,0 +1,127 @@
+From 6faa77fbe83cd5f7cfd903987f4c8c2543ad7faa Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sun, 22 Nov 2026 11:58:57 +0100
+Subject: [PATCH 20/30] warm: certify the AOP handoff to Linux
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c        | 21 +++++++++++++++++++++
+ src/warm_aop.c     | 20 ++++++++++++++++++++
+ src/warm_quiesce.h |  6 ++++++
+ 3 files changed, 47 insertions(+)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 8d89af8..b52934e 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -269,6 +269,15 @@ static int dt_set_chosen(void)
+     if (node < 0)
+         bail("FDT: /chosen node not found in devtree\n");
+ 
++#ifdef WARM_ENTRY
++    /* Fixed-width placeholders survive fdt_pack(); kboot_boot() replaces
++     * them in place only after the hardware normalization has succeeded. */
++    if (fdt_setprop_u32(dt, node, "apple,aop-handoff-version", 0) ||
++        fdt_setprop_u32(dt, node, "apple,aop-handoff-selected", 0) ||
++        fdt_setprop_u32(dt, node, "apple,aop-handoff-stable", 0))
++        bail("FDT: couldn't reserve AOP handoff certificate properties\n");
++#endif
++
+     for (int i = 0; i < MAX_CHOSEN_PARAMS; i++) {
+         if (!chosen_params[i][0])
+             break;
+@@ -3458,6 +3467,18 @@ int kboot_boot(void *kernel)
+      * differently from iBoot, and can be put back from here, is put back. */
+     printf("WARM: preserve hardware state; skip cold kboot init\n");
+     warm_quiesce();
++
++    u32 aop_selected, aop_stable;
++    if (warm_aop_get_certificate(&aop_selected, &aop_stable)) {
++        int chosen = fdt_path_offset(dt, "/chosen");
++        if (chosen < 0 ||
++            fdt_setprop_inplace_u32(dt, chosen, "apple,aop-handoff-version", 1) ||
++            fdt_setprop_inplace_u32(dt, chosen, "apple,aop-handoff-selected", aop_selected) ||
++            fdt_setprop_inplace_u32(dt, chosen, "apple,aop-handoff-stable", aop_stable))
++            bail("FDT: couldn't publish the AOP handoff certificate\n");
++        printf("WARM: AOP handoff certificate v1 selected=%#x stable=%#x\n", aop_selected,
++               aop_stable);
++    }
+ #endif
+ 
+     if (chip_id == T8015 || chip_id == T8012) {
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+index a0d9d95..0663ff7 100644
+--- a/src/warm_aop.c
++++ b/src/warm_aop.c
+@@ -87,6 +87,10 @@
+ /* ADT PMGR device IDs on S8000/S8003, in the proven observation order. */
+ static const u32 aop_domains[] = {44, 42, 47, 45, 46, 74};
+ 
++static bool aop_certified;
++static u32 aop_cert_selected;
++static u32 aop_cert_stable;
++
+ struct spi0_channel {
+     u32 ctl;
+     u32 route;
+@@ -333,6 +337,10 @@ int warm_aop_normalize(void)
+     u32 selected = BIT(SPI0_MPU_CHANNEL), stable = 0;
+     int ret = -1;
+ 
++    aop_certified = false;
++    aop_cert_selected = 0;
++    aop_cert_stable = 0;
++
+     if (chip_id != S8003 || board_id != 0x10)
+         return 0;
+     if (adt_path_offset_trace(adt, AOP_PATH, path) < 0 ||
+@@ -419,9 +427,21 @@ int warm_aop_normalize(void)
+     }
+     printf("warm AOP: certified stopped state normalized; selected=%#x stable=%#x\n",
+            selected, stable);
++    aop_cert_selected = selected;
++    aop_cert_stable = stable;
++    aop_certified = true;
+     ret = 1;
+ 
+ out:
+     aop_domains_release(saved);
+     return ret;
+ }
++
++bool warm_aop_get_certificate(u32 *selected, u32 *stable)
++{
++    if (!aop_certified)
++        return false;
++    *selected = aop_cert_selected;
++    *stable = aop_cert_stable;
++    return true;
++}
+diff --git a/src/warm_quiesce.h b/src/warm_quiesce.h
+index e1faa20..29f9387 100644
+--- a/src/warm_quiesce.h
++++ b/src/warm_quiesce.h
+@@ -3,6 +3,8 @@
+ #ifndef WARM_QUIESCE_H
+ #define WARM_QUIESCE_H
+ 
++#include "types.h"
++
+ /*
+  * Warm entry: put back into its cold-boot state what the previous OS left
+  * differently and that can be normalised from here.
+@@ -32,6 +34,10 @@ void warm_quiesce(void);
+ /* J71t: turn XNU's quiesced AOP/SPI0 handoff into the cold loader state. */
+ int warm_aop_normalize(void);
+ 
++/* A successful J71t normalization is carried to Linux in /chosen so the
++ * driver can finish the proven post-copy half of the handoff. */
++bool warm_aop_get_certificate(u32 *selected, u32 *stable);
++
+ /*
+  * Puts back the PCIe application clock only, the one clock source the storage
+  * controller needs.  For a storage start that runs before warm_quiesce().
+-- 
+2.49.0
+

@@ -1,0 +1,244 @@
+From 234bc4cce75c9cd9c6ea85789626ae0ed9997891 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Fri, 20 Nov 2026 17:51:05 +0100
+Subject: [PATCH 06/30] warm: Put back the clock sources the previous OS parked
+
+The save half of the iOS PMGR driver (AppleS8000PMGR, the function at
+0xfffffff005e926fc in the 16.7.10 iPad6,12 kernel, called last from the
+save override) parks the clock tree before the SoC is handed over: it
+writes 0x80100000 (enabled, source 0 = 24 MHz oscillator) to every clock
+word from PMGR +0x40000 to +0x400a8 except +0x400a4, 0x80000001 to the
+six spare generators, and puts PLL2, PLL4 and PLL5 in bypass. After a
+real sleep the boot loader programs its table again. A warm entry has no
+boot loader, so the kernel runs its consumers from 24 MHz: the PCIe
+application clock (266.67 MHz cold), USB, SPI, GPIO, the audio
+references. Cold against iOS-entered readback, 2026-11-20: 48 PMGR words
+differ, all of them written by that function.
+
+Add a quiesce step that writes the boot loader's value back to each
+parked source, the way the boot loader does it: keep bits 23:20, write,
+wait for the pending bit (30) to clear, parents before children. The
+table is keyed by chip ID (S8000, S8003); the values are the boot
+loader table of iPad6,12 20H350, equal to the cold readback. The S8000
+row uses the same table and has not been read on an S8000 device.
+
+Nothing is written unless PLL0 and PLL1 run unbypassed and every word
+of the table reads either the parked or the cold value. Left out: the 16
+sources owned by the SoC performance state (they do not take the parked
+select), clock 12 with PLL2 (the MIPI DSI source, no consumer on an eDP
+board, needs a PLL relock), PLL5, and bits 23:20 of clock 30.
+
+Unflown. The step list asks for a flight that shows the kernel needs a
+step; that flight (NVMe on an iOS-entered boot) is still to come.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_quiesce.c | 184 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 184 insertions(+)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 3f92caa..d8cd0c3 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -243,6 +243,189 @@ static int seq_hold_release(void)
+     return (now & seq->hold) ? -1 : 1;
+ }
+ 
++/*
++ * PMGR clock sources.
++ *
++ * One configuration word per clock: bit 31 enable, bit 30 "change pending",
++ * bits 27:24 source select (0 is the 24 MHz oscillator on every one), bits
++ * 23:20 a field the boot loader keeps as found, bit 8 a read-only status
++ * ("output stopped": set on a disabled clock, and on an idle one while
++ * automatic clock gating is on), bits 5:0 the divider of the spare
++ * generators.
++ *
++ * iOS parks the tree before it hands the SoC over: the save half of its
++ * PMGR driver writes 0x80100000 (enabled, oscillator) to every word from
++ * +0x40000 to +0x400a8 except +0x400a4, 0x80000001 to the six spare
++ * generators, and puts PLL2, PLL4 and PLL5 in bypass.  After a real sleep
++ * the boot loader programs its table again; a warm entry has no boot loader,
++ * so the consumers that the kernel then enables run from 24 MHz: the PCIe
++ * application clock (266.67 MHz cold), USB, SPI, GPIO, the audio references.
++ * Sixteen words do not take the parked select, their source belongs to the
++ * SoC performance state; they are not in the table.
++ *
++ * The step writes the boot loader's value back to each parked word, the
++ * way the boot loader does: keep bits 23:20, write, wait for bit 30 to
++ * clear.  Parents come before their children (56/57 before 27/28, 13 before
++ * 38..42).  The four unused spare generators are switched off last, as cold.
++ * The step stops at the first word whose change stays pending, so the PCIe
++ * clock goes first: it has no parent in the table and is running, while
++ * most of the others are stopped by automatic clock gating, a case the
++ * boot loader (gating off) never meets.
++ *
++ * Nothing is written unless PLL0 and PLL1 run unbypassed and every word in
++ * the table reads either the parked or the cold value.  Left out, so still
++ * different from a cold boot: clock 12 and PLL2 (1200 MHz, the MIPI DSI
++ * source; no consumer on an eDP board, and a PLL relock is the one write
++ * here that could stop the SoC), PLL5, and bits 23:20 of clock 30 (2 cold,
++ * 1 parked; meaning unknown).
++ *
++ * Values: boot loader table of iPad6,12 (S8003) 20H350, equal to the cold
++ * readback of the same device.  The S8000 row uses the same table and has
++ * not been read on an S8000 device.
++ *
++ * Offsets are from the first register block of /arm-io/pmgr.
++ */
++#define CLK_CFG_PENDING  BIT(30)
++#define CLK_CFG_KEEP     GENMASK(23, 20)
++#define CLK_CFG_STOPPED  BIT(8)
++#define CLK_PARKED       0x80100000
++#define CLK_SPARE_PARKED 0x80000001
++#define CLK_POLL_READS   1000000
++#define PLL_ENABLE       BIT(31)
++#define PLL_BYPASS       BIT(27)
++#define PLL_PENDING      BIT(25)
++
++struct clk_source {
++    u8 id;
++    u32 reg;
++    u32 parked;
++    u32 cold;
++};
++
++static const struct clk_source clk_sources_s8000[] = {
++    {49, 0x400a0, CLK_PARKED, 0x87100000}, /* PCIe application, PLL0 / 6 */
++    {56, 0x40210, CLK_SPARE_PARKED, 0x81000006}, /* 48 MHz generators, PLL1 / 5 / 6 */
++    {57, 0x40214, CLK_SPARE_PARKED, 0x81000006},
++    {13, 0x40010, CLK_PARKED, 0x85100000}, /* NCO reference 0, PLL0 / 2 */
++    {14, 0x40014, CLK_PARKED, 0x85100000}, /* NCO reference 1 */
++    {16, 0x4001c, CLK_PARKED, 0x88100000}, /* NCO algorithm 1, PLL0 / 16 */
++    {17, 0x40020, CLK_PARKED, 0x85100000}, /* HSIC PHY reference, oscillator / 2 */
++    {18, 0x40024, CLK_PARKED, 0x85100000}, /* USB 480 MHz 0, PLL1 / 3 */
++    {19, 0x40028, CLK_PARKED, 0x85100000}, /* USB 480 MHz 1 */
++    {20, 0x4002c, CLK_PARKED, 0x85100000}, /* USB OHCI 48 MHz */
++    {21, 0x40030, CLK_PARKED, 0x85100000}, /* USB, PLL1 / 12 */
++    {22, 0x40034, CLK_PARKED, 0x85100000}, /* USB free-running 60 MHz */
++    {27, 0x40048, CLK_PARKED, 0x81100000}, /* ISP sensor reference 0, from 56 */
++    {28, 0x4004c, CLK_PARKED, 0x82100000}, /* ISP sensor reference 1, from 57 */
++    {38, 0x40074, CLK_PARKED, 0x85100000}, /* MCA0..4 master, from 13 */
++    {39, 0x40078, CLK_PARKED, 0x86100000},
++    {40, 0x4007c, CLK_PARKED, 0x87100000},
++    {41, 0x40080, CLK_PARKED, 0x88100000},
++    {42, 0x40084, CLK_PARKED, 0x89100000},
++    {44, 0x4008c, CLK_PARKED, 0x85100000}, /* GPIO, PLL0 / 32 */
++    {45, 0x40090, CLK_PARKED, 0x85100000}, /* SPI0..3, PLL0 / 26 */
++    {46, 0x40094, CLK_PARKED, 0x85100000},
++    {47, 0x40098, CLK_PARKED, 0x85100000},
++    {48, 0x4009c, CLK_PARKED, 0x85100000},
++    {51, 0x400a8, CLK_PARKED, 0x86100000}, /* 533 MHz, PLL0 / 3 */
++    {52, 0x40200, CLK_SPARE_PARKED, 0x00000000}, /* unused spare generators, off */
++    {53, 0x40204, CLK_SPARE_PARKED, 0x00000000},
++    {54, 0x40208, CLK_SPARE_PARKED, 0x00000000},
++    {55, 0x4020c, CLK_SPARE_PARKED, 0x00000000},
++};
++
++static const struct clk_restore {
++    u32 chip_id;
++    u32 plls[2]; /* parents that must run: PLL0, PLL1 */
++    const struct clk_source *sources;
++    size_t count;
++} clk_restores[] = {
++    {S8000, {0x0, 0x4000}, clk_sources_s8000, ARRAY_SIZE(clk_sources_s8000)},
++    {S8003, {0x0, 0x4000}, clk_sources_s8000, ARRAY_SIZE(clk_sources_s8000)},
++};
++
++static u32 clk_cfg(u64 reg)
++{
++    return read32(reg) & ~(CLK_CFG_STOPPED | CLK_CFG_PENDING);
++}
++
++static int clk_sources_restore(void)
++{
++    const struct clk_restore *clk = NULL;
++    for (size_t i = 0; i < ARRAY_SIZE(clk_restores); i++)
++        if (clk_restores[i].chip_id == chip_id)
++            clk = &clk_restores[i];
++    if (!clk)
++        return 0;
++
++    int adt_path[8];
++    u64 base;
++    if (adt_path_offset_trace(adt, "/arm-io/pmgr", adt_path) < 0 ||
++        adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0) {
++        printf("warm quiesce: clocks: no /arm-io/pmgr register block, skipped\n");
++        return -1;
++    }
++
++    for (size_t i = 0; i < ARRAY_SIZE(clk->plls); i++) {
++        u32 pll = read32(base + clk->plls[i]);
++        if ((pll & (PLL_ENABLE | PLL_BYPASS | PLL_PENDING)) != PLL_ENABLE) {
++            printf("warm quiesce: clocks: PLL at %#lx is %#010x, not running; nothing written\n",
++                   base + clk->plls[i], pll);
++            return -1;
++        }
++    }
++
++    size_t parked = 0;
++    for (size_t i = 0; i < clk->count; i++) {
++        const struct clk_source *src = &clk->sources[i];
++        u32 raw = read32(base + src->reg);
++        u32 cfg = raw & ~(CLK_CFG_STOPPED | CLK_CFG_PENDING);
++        if (cfg == src->parked && cfg != src->cold) {
++            parked++;
++        } else if (cfg != src->cold || (raw & CLK_CFG_PENDING)) {
++            printf("warm quiesce: clock %u at %#lx is %#010x, neither parked (%#010x) nor cold "
++                   "(%#010x); nothing written\n",
++                   src->id, base + src->reg, raw, src->parked, src->cold);
++            return -1;
++        }
++    }
++    printf("warm quiesce: clocks: %lu of %lu sources parked by the previous OS\n", parked,
++           clk->count);
++
++    int changed = 0;
++    for (size_t i = 0; i < clk->count; i++) {
++        const struct clk_source *src = &clk->sources[i];
++        u64 reg = base + src->reg;
++        u32 old = read32(reg);
++        if ((old & ~(CLK_CFG_STOPPED | CLK_CFG_PENDING)) == src->cold)
++            continue;
++
++        u32 val = src->cold;
++        if (val)
++            val = (val & ~CLK_CFG_KEEP) | (old & CLK_CFG_KEEP);
++        write32(reg, val);
++
++        u32 reads = 0;
++        u32 now;
++        do {
++            now = read32(reg);
++        } while ((now & CLK_CFG_PENDING) && ++reads < CLK_POLL_READS);
++
++        printf("warm quiesce: clock %u at %#lx: %#010x -> %#010x\n", src->id, reg, old, now);
++        if (now & CLK_CFG_PENDING) {
++            printf("warm quiesce: clock %u: change still pending, stopped here\n", src->id);
++            return -1;
++        }
++        if (clk_cfg(reg) != val) {
++            printf("warm quiesce: clock %u: wrote %#010x, reads %#010x, stopped here\n", src->id,
++                   val, now);
++            return -1;
++        }
++        changed++;
++    }
++    return changed;
++}
++
+ /*
+  * Apple A9 (S8000/S8003), entered from iOS 16.
+  *
+@@ -255,6 +438,7 @@ static const struct warm_quiesce_step steps_s8000[] = {
+     {"SmartIO CPU stopped", sio_cpu_stop},
+ #endif
+     {"Voltage sequencer hold released", seq_hold_release},
++    {"Clock sources restored", clk_sources_restore},
+ };
+ 
+ static const struct {
+-- 
+2.49.0
+

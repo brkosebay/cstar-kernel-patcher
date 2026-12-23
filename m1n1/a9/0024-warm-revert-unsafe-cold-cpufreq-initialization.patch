@@ -1,0 +1,43 @@
+From 7d9bfd6f8ed89521c64d3aafdc6e9146db29fd24 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sun, 22 Nov 2026 20:28:42 +0100
+Subject: [PATCH 24/30] warm: revert unsafe cold cpufreq initialization
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c | 11 -----------
+ 1 file changed, 11 deletions(-)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 307225a..60d3c0b 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -8,7 +8,6 @@
+ #include "akf_fw.h"
+ #include "assert.h"
+ #include "clk.h"
+-#include "cpufreq.h"
+ #include "dapf.h"
+ #include "devicetree.h"
+ #include "display.h"
+@@ -3470,16 +3469,6 @@ int kboot_boot(void *kernel)
+     printf("WARM: preserve hardware state; skip cold kboot init\n");
+     warm_quiesce();
+ 
+-    /* iOS quiesces the CPU complex to its lowest performance state before
+-     * handing off.  Linux can update the requested pstate afterward, but the
+-     * A9 does not leave that state unless the APSC and voltage sequencer have
+-     * first been normalized as they are on m1n1's cold path.  Reuse that
+-     * proven sequence here: APSC state, cpu-apsc feature, automatic voltage
+-     * sequencing, then the board's default pstate. */
+-    if (cpufreq_init())
+-        bail("WARM: CPU performance-state normalization failed\n");
+-    printf("WARM: CPU performance state normalized\n");
+-
+     u32 aop_selected, aop_stable;
+     if (warm_aop_get_certificate(&aop_selected, &aop_stable)) {
+         int chosen = fdt_path_offset(dt, "/chosen");
+-- 
+2.49.0
+

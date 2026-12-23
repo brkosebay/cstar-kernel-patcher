@@ -1,0 +1,47 @@
+From 238f2c0773ca9ce1f7f284645c5909d0c322531a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Mon, 23 Nov 2026 13:13:39 +0100
+Subject: [PATCH 27/30] warm: stop every running periodic AOP SPI0 channel
+
+From iOS, channel 7 (route 0x40, the periodic rate and configuration) was
+not selected because its interval word read 0 right after the controller
+reset.  It kept running and Linux found fault word 0x4000 and SCM 3 at probe.
+Select a running channel by the periodic signature too, and log the channels.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_aop.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+index 4a649d4..ea29556 100644
+--- a/src/warm_aop.c
++++ b/src/warm_aop.c
+@@ -396,8 +396,21 @@ int warm_aop_normalize(void)
+ 
+     for (unsigned int channel = 0; channel < SPI0_CHANNELS; channel++) {
+         spi0_channel_read(channel, &channels[channel]);
+-        if (channel != SPI0_MPU_CHANNEL && (channels[channel].ctl & SPI0_CH_RUN) &&
+-            channels[channel].interval)
++        if (channels[channel].ctl || channels[channel].interval)
++            printf("warm AOP: SPI0 channel %u ctl=%#x route=%#x rate=%#x cfg=%#x interval=%#x\n",
++                   channel, channels[channel].ctl, channels[channel].route,
++                   channels[channel].rate, channels[channel].cfg, channels[channel].interval);
++        if (channel == SPI0_MPU_CHANNEL || !(channels[channel].ctl & SPI0_CH_RUN))
++            continue;
++        /*
++         * A running periodic channel.  Right after the controller reset its
++         * interval word can still read 0 (seen from iOS: channel 7 was left
++         * running and faulted again under Linux), so the periodic rate and
++         * configuration select it as well.
++         */
++        if (channels[channel].interval ||
++            (channels[channel].rate == SPI0_PERIODIC_RATE &&
++             channels[channel].cfg == SPI0_PERIODIC_CFG))
+             selected |= BIT(channel);
+     }
+     printf("warm AOP: SPI0 teardown selected=%#x order=3-then-ascending\n", selected);
+-- 
+2.49.0
+

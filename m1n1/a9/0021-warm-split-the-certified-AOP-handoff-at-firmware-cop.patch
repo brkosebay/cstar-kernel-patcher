@@ -1,0 +1,77 @@
+From c789a39ff5dbdca7685e98d4ca55bd4adc379322 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sun, 22 Nov 2026 13:36:35 +0100
+Subject: [PATCH 21/30] warm: split the certified AOP handoff at firmware copy
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c    |  3 ++-
+ src/warm_aop.c | 31 ++++++-------------------------
+ 2 files changed, 8 insertions(+), 26 deletions(-)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index b52934e..60d3c0b 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -272,7 +272,8 @@ static int dt_set_chosen(void)
+ #ifdef WARM_ENTRY
+     /* Fixed-width placeholders survive fdt_pack(); kboot_boot() replaces
+      * them in place only after the hardware normalization has succeeded. */
+-    if (fdt_setprop_u32(dt, node, "apple,aop-handoff-version", 0) ||
++    /* Failed normalization must remain distinguishable from no handoff. */
++    if (fdt_setprop_u32(dt, node, "apple,aop-handoff-version", UINT32_MAX) ||
+         fdt_setprop_u32(dt, node, "apple,aop-handoff-selected", 0) ||
+         fdt_setprop_u32(dt, node, "apple,aop-handoff-stable", 0))
+         bail("FDT: couldn't reserve AOP handoff certificate properties\n");
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+index 0663ff7..1723fcd 100644
+--- a/src/warm_aop.c
++++ b/src/warm_aop.c
+@@ -395,37 +395,18 @@ int warm_aop_normalize(void)
+             goto out;
+         }
+ 
+-    for (u32 sample = 0; sample < SPI0_QUIET_SAMPLES; sample++) {
+-        if (sample)
+-            udelay(5000);
+-        if (!spi0_faults_clear()) {
+-            printf("warm AOP: quiet window reasserted at sample %u\n", sample);
+-            goto out;
+-        }
+-    }
+-
+-    write32(wrapper + AOP_INTC_ACK, AOP_INTC_SPI0);
+-    (void)read32(wrapper + AOP_INTC_ACK);
+-    write32(wrapper + AOP_INTC_RESET, 1);
+-    (void)read32(wrapper + AOP_INTC_RESET);
+-    write32(wrapper + AOP_INTC_RESET, 0);
+-    if (read32(wrapper + AOP_INTC_RESET) || !spi0_faults_clear()) {
+-        printf("warm AOP: INTC reset or final SPI0 gate failed\n");
+-        goto out;
+-    }
+-    for (unsigned int channel = 0; channel < SPI0_CHANNELS; channel++)
+-        if ((selected & BIT(channel)) &&
+-            !spi0_channel_verify(channel, stable & BIT(channel))) {
+-            printf("warm AOP: channel %u changed after INTC reset\n", channel);
+-            goto out;
+-        }
++    /*
++     * Stop here.  Linux owns the post-copy quiet window, old-SPI0 ACK and
++     * private-INTC reset.  Running those here would certify a state that can
++     * change again while Linux replaces and verifies the AOP SRAM image.
++     */
+     if ((read32(wrapper + AOP_CPU_CONTROL) & AOP_CPU_RUN) || read32(control) ||
+         ((read32(wrapper + AOP_INBOX_CTRL) | read32(wrapper + AOP_OUTBOX_CTRL)) &
+          AOP_MBOX_FAULTS)) {
+         printf("warm AOP: wrapper changed before release\n");
+         goto out;
+     }
+-    printf("warm AOP: certified stopped state normalized; selected=%#x stable=%#x\n",
++    printf("warm AOP: certified pre-copy stopped state; selected=%#x stable=%#x\n",
+            selected, stable);
+     aop_cert_selected = selected;
+     aop_cert_stable = stable;
+-- 
+2.49.0
+

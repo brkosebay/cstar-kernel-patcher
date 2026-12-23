@@ -1,0 +1,129 @@
+From b45989c5ba9a72ac54bd40d31eadc5ca776c8da7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 20:23:13 +0100
+Subject: [PATCH 14/30] warm: use stock m1n1 boot interface
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/fb.c | 80 ++++++++++++++++----------------------------------------
+ 1 file changed, 23 insertions(+), 57 deletions(-)
+
+diff --git a/src/fb.c b/src/fb.c
+index 7bfab5f..1199401 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -411,6 +411,25 @@ void fb_clear_direct(void)
+     memset64((void *)cur_boot_args.video.base, 0, fb_size);
+ }
+ 
++static void fb_set_console_layout(void)
++{
++    console.margin.rows = 2;
++    console.margin.cols = 4;
++    console.cursor.col = 0;
++    console.cursor.row = 0;
++
++    if (fb.height < fb.width) {
++        console.cursor.max_row = (fb.height / console.font.height) - 2 * console.margin.rows;
++        console.cursor.max_col =
++            ((fb.width - logo->width) / 2) / console.font.width - 2 * console.margin.cols;
++    } else { // there aren't much screen real estate for us to waste here
++        console.cursor.max_row = (fb.height / console.font.height);
++        console.cursor.max_col = (fb.width / console.font.width);
++        console.margin.rows = 0;
++        console.margin.cols = 0;
++    }
++}
++
+ void fb_init(bool clear)
+ {
+     void *custom_128, *custom_256;
+@@ -446,22 +465,7 @@ void fb_init(bool clear)
+         console.font.height = 16;
+     }
+ 
+-    console.margin.rows = 2;
+-    console.margin.cols = 4;
+-    console.cursor.col = 0;
+-    console.cursor.row = 0;
+-
+-    if (fb.height < fb.width) {
+-        console.cursor.max_row = (fb.height / console.font.height) - 2 * console.margin.rows;
+-        console.cursor.max_col =
+-            ((fb.width - logo->width) / 2) / console.font.width - 2 * console.margin.cols;
+-    } else { // there aren't much screen real estate for us to waste here
+-        console.cursor.max_row = (fb.height / console.font.height);
+-        console.cursor.max_col = (fb.width / console.font.width);
+-        console.margin.rows = 0;
+-        console.margin.cols = 0;
+-    }
+-
++    fb_set_console_layout();
+     console.initialized = true;
+     console.active = false;
+ 
+@@ -785,40 +789,6 @@ static void warm_fb_outline(u32 x, u32 y, u32 w, u32 h, u32 thickness, rgb_t col
+     fb_fill(x + w - thickness, y, thickness, h, color);
+ }
+ 
+-static void warm_fb_draw_splash(void)
+-{
+-    const rgb_t black = {7, 9, 14};
+-    const rgb_t white = {235, 240, 250};
+-    const rgb_t green = {80, 255, 190};
+-    const rgb_t muted = {165, 180, 205};
+-    const rgb_t magenta = {255, 0, 255};
+-    const rgb_t bars[] = {{255, 0, 0}, {0, 255, 0}, {0, 80, 255}, {255, 0, 255}};
+-    const char labels[] = "RGBM";
+-
+-    fb_clear(black);
+-    for (u32 i = 0; i < ARRAY_SIZE(bars); i++) {
+-        fb_fill(i * fb.width / 4, 0, fb.width / 4, 120, bars[i]);
+-        char label[2] = {labels[i], 0};
+-        warm_fb_draw_text(i * fb.width / 4 + 24, 24, label, 2, white);
+-    }
+-
+-    warm_fb_outline(80, 180, fb.width - 160, 430, 8, magenta);
+-    warm_fb_draw_text(125, 225, "m1n1", 2, white);
+-    warm_fb_draw_text(125, 315, "WARM CONSOLE ONLINE", 1, green);
+-    warm_fb_draw_text(125, 375, "A9 / j71t / EL1", 1, muted);
+-    warm_fb_draw_text(125, 435, "ADBE + DART ADOPTED", 1, muted);
+-
+-    warm_fb_draw_text(110, 690, "[warm] XNU shutdown handoff       OK", 1, green);
+-    warm_fb_draw_text(110, 755, "[warm] m1n1 USB gadget            OK", 1, green);
+-    warm_fb_draw_text(110, 820, "[warm] scanout retained           OK", 1, green);
+-    warm_fb_draw_text(110, 885, "[warm] DART scanout -> bank0      OK", 1, green);
+-    warm_fb_draw_text(110, 950, "[next] native m1n1 log console", 1, white);
+-
+-    warm_fb_outline(70, 1040, fb.width - 140, 930, 4, (rgb_t){65, 85, 115});
+-    warm_fb_draw_text(95, 1060, "m1n1 log", 1, muted);
+-    fb_update();
+-}
+-
+ static void warm_fb_hex(char *out, u64 value)
+ {
+     static const char digits[] = "0123456789abcdef";
+@@ -919,16 +889,12 @@ bool fb_init_warm_live(void)
+     console.font.width = 16;
+     console.font.height = 32;
+ 
+-    console.margin.rows = 35;
+-    console.margin.cols = 5;
+-    console.cursor.row = 0;
+-    console.cursor.col = 0;
+-    console.cursor.max_row = 25;
+-    console.cursor.max_col = (fb.width / console.font.width) - 10;
++    fb_set_console_layout();
+     console.initialized = true;
+     console.active = false;
+ 
+-    warm_fb_draw_splash();
++    fb_clear(int2rgb(0));
++    fb_display_logo();
+     warm_fb_console_active = true;
+     printf("WARM fb: direct console %ux%u stride=%#x at %p, no shadow allocation\n", fb.width,
+            fb.height, fb.stride * 4, fb.ptr);
+-- 
+2.49.0
+

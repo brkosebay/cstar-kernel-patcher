@@ -1,0 +1,581 @@
+From fd379eea51ec6d41e7ba081a0eb4a49716d787b6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 19:15:23 +0100
+Subject: [PATCH 07/30] warm: Start the internal NVMe after an entry from a
+ running OS
+
+The read-only apcie NVMe backend could not start the S8003 storage
+controller in a body entered from iOS: the enable ended in a fatal status
+(CSTS 0x2). The cause was found from Linux on the same entry: iOS parks
+the PCIe application clock (clock 49) on the 24 MHz oscillator, and the
+controller's firmware still holds the iOS session.
+
+In a WARM_ENTRY build the storage start now
+
+- puts back clock 49 first (warm_quiesce_pcie_clock(), the one word of the
+  "Clock sources restored" step, which later finds it cold),
+- stops the inherited controller over the link it still has (a normal
+  shutdown first if it never had one, then CC.EN and SHN clear, RDY = 0,
+  bus mastering off), and leaves the port alone if that fails,
+- holds the storage controller's reset (root complex 0x24 bit 0 = 0) for
+  10 ms in the first port power cycle, as Linux does on this entry,
+- prints each stage and, on a failure, the clock, the root complex, both
+  AER records, CC/CSTS and the firmware's fatal record before the teardown,
+- waits 10 s for RDY instead of 30 s,
+- leaves the PCIe power domains on at shutdown: the kernel that follows a
+  warm entry does not start with them off.
+
+Nothing calls the storage start on a warm entry by itself; the host asks
+for it over the proxy (P_MAIN_STORAGE_INIT). The cold build changes in one
+place: submit() refuses every opcode but identify, queue creation and
+deletion on the admin queue and read on the I/O queue.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/apcie_nvme.c   | 383 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/warm_quiesce.c |  59 +++++++
+ src/warm_quiesce.h |   7 +
+ 3 files changed, 448 insertions(+), 1 deletion(-)
+
+diff --git a/src/apcie_nvme.c b/src/apcie_nvme.c
+index 6a06676..ed0b7f8 100644
+--- a/src/apcie_nvme.c
++++ b/src/apcie_nvme.c
+@@ -19,6 +19,9 @@
+ #include "pmgr.h"
+ #include "string.h"
+ #include "utils.h"
++#ifdef WARM_ENTRY
++#include "warm_quiesce.h"
++#endif
+ 
+ #define APCIE_PATH  "/arm-io/apcie"
+ #define BRIDGE_PATH "/arm-io/apcie/pci-bridge0"
+@@ -170,7 +173,15 @@
+ #define QUEUE_DEPTH     16
+ #define TAG_IDENTIFY    0
+ #define TAG_READ        1
++#ifdef WARM_ENTRY
++/*
++ * Entered from a running OS: Linux's wait for RDY on this board is 5 s, and
++ * the whole start has to fit one proxy call.
++ */
++#define ENABLE_TIMEOUT 10000000
++#else
+ #define ENABLE_TIMEOUT  30000000
++#endif
+ #define COMMAND_TIMEOUT 5000000
+ 
+ struct apcie_tunable {
+@@ -299,6 +310,30 @@ static bool powered, link_up, controller_on, initialized;
+ static const struct apcie_soc *soc;
+ static u32 max_blocks;
+ 
++#ifdef WARM_ENTRY
++/* The endpoint's memory window as the root complex maps it */
++#define PCI_MEM              0xc0000000UL
++#define CPU_MEM              0x7c0000000UL
++#define ANS_REG_FATAL        0x1910 /* the firmware's record of a fatal status */
++#define ANS_REG_BFH          0x1b18 /* boot-from-host marker */
++#define PMGR_PATH            "/arm-io/pmgr"
++#define PMGR_CLK_PCIE        0x400a0 /* clock source 49 */
++#define S8003_RC_CTRL_STAT   0x0020  /* follows the storage controller */
++#define NVME_RESET_HOLD      10000
++#define INHERITED_SHN_WAIT   5000000
++#define INHERITED_STOP_WAIT  2000000
++#define INHERITED_CFG_WAIT   100000
++
++static const char *warm_stage = "none";
++static bool warm_reset_pending;
++
++#define STEP(name)                                                                                 \
++    do {                                                                                           \
++        warm_stage = name;                                                                         \
++        printf("apcie-nvme: STEP %s\n", warm_stage);                                               \
++    } while (0)
++#endif
++
+ static int t8010_setup_link(void);
+ 
+ static void apply_tunables(u64 base, const struct apcie_tunable *t, size_t count)
+@@ -610,6 +645,30 @@ static int s8003_power_cycle_port0(void)
+     if (wait32(rc_base + S8003_RC_PORT_CTL, S8003_RC_PORT_CTL_ENABLE, 0, 250000, "port off"))
+         return -1;
+ 
++#ifdef WARM_ENTRY
++    /*
++     * The storage controller's own reset ("NVMe reset" in iOS): 0 holds the
++     * controller in reset, 1 releases it, and it may only be asserted with the
++     * port off. The port cycle and PERST# reset the link and the endpoint's
++     * configuration space; the firmware keeps the previous OS's session
++     * across them. As iOS restarts the controller in place, and as Linux does
++     * on this entry (pcie-apple-h9p: Reset the S8003 storage controller when
++     * entered from a running system): hold it for 10 ms, once; the mode
++     * writes below release it. A link retry cycles the port as it always did.
++     */
++    if (warm_reset_pending) {
++        u32 was = read32(rc_base + S8003_RC_NVME_MODE1);
++
++        warm_reset_pending = false;
++        write32(rc_base + S8003_RC_NVME_MODE1, 0);
++        read32(rc_base + S8003_RC_NVME_MODE1);
++        udelay(NVME_RESET_HOLD);
++        printf("apcie-nvme: storage controller reset (NVMe reset 0x%x -> 0x%x, port ctl 0x%x pwr "
++               "0x%x refclk 0x%x)\n",
++               was, read32(rc_base + S8003_RC_NVME_MODE1), read32(rc_base + S8003_RC_PORT_CTL),
++               read32(rc_base + S8003_RC_PORT_PWR), read32(rc_base + S8003_RC_PORT_REFCLK));
++    }
++#endif
+     write32(rc_base + S8003_RC_NVME_MODE0, 1);
+     udelay(150);
+     write32(rc_base + S8003_RC_NVME_MODE1, 1);
+@@ -933,9 +992,26 @@ static u64 queue_iova(int index)
+     return QUEUE_IOVA + index * SZ_4K;
+ }
+ 
+-/* Only these opcodes exist in this driver: no write path. */
++/*
++ * Read-only: the admin queue carries identify and the creation and deletion
++ * of the one I/O queue pair, the I/O queue carries reads. Nothing else is
++ * put on a queue, whatever a caller builds.
++ */
++static bool opcode_allowed(const struct queue *q, u8 opcode)
++{
++    if (q->qid)
++        return opcode == NVME_CMD_READ;
++    return opcode == NVME_ADMIN_IDENTIFY || opcode == NVME_ADMIN_CREATE_SQ ||
++           opcode == NVME_ADMIN_CREATE_CQ || opcode == NVME_ADMIN_DELETE_SQ ||
++           opcode == NVME_ADMIN_DELETE_CQ;
++}
++
+ static bool submit(struct queue *q, struct nvme_sqe *cmd)
+ {
++    if (!opcode_allowed(q, cmd->opcode)) {
++        printf("apcie-nvme: opcode 0x%x on queue %u refused: read-only\n", cmd->opcode, q->qid);
++        return false;
++    }
+     cmd->cid = ++q->cid;
+     q->sq[q->sq_tail] = *cmd;
+     dc_civac_range(&q->sq[q->sq_tail], sizeof(*cmd));
+@@ -1176,12 +1252,313 @@ void apcie_nvme_shutdown(void)
+     if (controller_on)
+         stop_controller();
+     port_down();
++#ifndef WARM_ENTRY
+     pmgr_adt_power_disable(APCIE_PATH);
++#else
++    /*
++     * The kernel that follows a warm entry does not start with the PCIe
++     * domains off (its first DART access stops it): leave them on, with the
++     * port down. Switching them off does not reset the root complex anyway.
++     */
++#endif
+     free_all();
+     powered = link_up = controller_on = initialized = false;
+     printf("apcie-nvme: shut down\n");
+ }
+ 
++#ifdef WARM_ENTRY
++static u32 s8003_ltssm(void)
++{
++    return FIELD_GET(S8003_PORT_LTSSM, read32(port_base + S8003_PORT_LINKCDMSTS));
++}
++
++static bool is_s8003(void)
++{
++    return soc->setup_link == s8003_setup_link;
++}
++
++static void warm_print_aer(const char *name, u64 cfg)
++{
++    u32 aer = find_ext_cap(cfg, 0x0001);
++
++    if (!aer) {
++        printf("apcie-nvme: %s: no AER capability\n", name);
++        return;
++    }
++    printf("apcie-nvme: %s AER: UE 0x%x CE 0x%x ctl 0x%x header log %08x %08x %08x %08x\n", name,
++           read32(cfg + aer + 0x04), read32(cfg + aer + 0x10), read32(cfg + aer + 0x18),
++           read32(cfg + aer + 0x1c), read32(cfg + aer + 0x20), read32(cfg + aer + 0x24),
++           read32(cfg + aer + 0x28));
++}
++
++/*
++ * What a failed start leaves, printed before anything is torn down. Each
++ * part is read only if the stage that makes it readable was reached: the
++ * root complex with apcie powered, the port and both configuration spaces
++ * with the port on and the link up, the controller's registers with its BAR
++ * where this backend put it and memory decoding on (a read of the BAR
++ * without it is an SError).
++ */
++static void warm_dump(void)
++{
++    u64 pmgr;
++
++    printf("apcie-nvme: init FAILED at: %s\n", warm_stage);
++    if (get_reg(PMGR_PATH, 0, &pmgr, NULL) == 0)
++        printf("apcie-nvme: dump: clock 49 at 0x%lx = 0x%08x (cold 0x87100000)\n",
++               pmgr + PMGR_CLK_PCIE, read32(pmgr + PMGR_CLK_PCIE));
++    if (!powered || !is_s8003()) {
++        printf("apcie-nvme: dump: apcie not powered by this start, nothing else read\n");
++        return;
++    }
++    printf("apcie-nvme: dump: RC20 0x%x NVMe reset 0x%x RC2c 0x%x port ctl 0x%x pwr 0x%x refclk "
++           "0x%x ready 0x%x\n",
++           read32(rc_base + S8003_RC_CTRL_STAT), read32(rc_base + S8003_RC_NVME_MODE1),
++           read32(rc_base + S8003_RC_STAT), read32(rc_base + S8003_RC_PORT_CTL),
++           read32(rc_base + S8003_RC_PORT_PWR), read32(rc_base + S8003_RC_PORT_REFCLK),
++           read32(rc_base + S8003_RC_PORT_READY));
++    if (!s8003_port_on()) {
++        printf("apcie-nvme: dump: port 0 is off: link, configuration space and BAR not read\n");
++        return;
++    }
++
++    u32 linksts = read32(port_base + S8003_PORT_LINKSTS);
++    printf("apcie-nvme: dump: LINKSTS 0x%x LTSSM 0x%x port IRQ 0x%x\n", linksts, s8003_ltssm(),
++           read32(port_base + PORT_IRQSTAT));
++    if (!(linksts & BIT(0))) {
++        printf("apcie-nvme: dump: link down: configuration space and BAR not read\n");
++        return;
++    }
++
++    u64 root = cfg_addr(0), ep = cfg_addr(1);
++    u32 rcmd = read32(root + 0x04);
++    printf("apcie-nvme: dump: root port cmd/sta 0x%x buses 0x%x window 0x%x\n", rcmd,
++           read32(root + 0x18), read32(root + 0x20));
++    warm_print_aer("root port", root);
++    if (((read32(root + 0x18) >> 8) & 0xff) != 1) {
++        printf("apcie-nvme: dump: bus 1 not routed: endpoint not read\n");
++        return;
++    }
++    u32 ids = read32(ep);
++    if ((ids & 0xffff) != 0x106b) {
++        printf("apcie-nvme: dump: no endpoint at 01:00.0 (0x%08x)\n", ids);
++        return;
++    }
++    u32 ecmd = read32(ep + 0x04), bar0 = read32(ep + 0x10), bar1 = read32(ep + 0x14);
++    u32 pcie = find_cap(ep, 0x10);
++    printf("apcie-nvme: dump: 01:00.0 id 0x%08x cmd/sta 0x%x BAR 0x%x 0x%x DEVCTL/STA 0x%x "
++           "LNKCTL/STA 0x%x\n",
++           ids, ecmd, bar0, bar1, pcie ? read32(ep + pcie + 0x08) : 0,
++           pcie ? read32(ep + pcie + 0x10) : 0);
++    warm_print_aer("01:00.0", ep);
++    if (!(rcmd & 0x2) || !(ecmd & 0x2) || (bar0 & ~0xfU) != BAR_PCI || bar1) {
++        printf("apcie-nvme: dump: memory decoding off or BAR not ours: controller not read\n");
++        return;
++    }
++    printf("apcie-nvme: dump: CC 0x%x CSTS 0x%x boot-from-host 0x%x\n", read32(BAR_CPU + NVME_CC),
++           read32(BAR_CPU + NVME_CSTS), read32(BAR_CPU + ANS_REG_BFH));
++    printf("apcie-nvme: dump: fatal record at BAR0+0x1910: %08x %08x %08x %08x\n",
++           read32(BAR_CPU + ANS_REG_FATAL), read32(BAR_CPU + ANS_REG_FATAL + 4),
++           read32(BAR_CPU + ANS_REG_FATAL + 8), read32(BAR_CPU + ANS_REG_FATAL + 12));
++    printf("apcie-nvme: dump: DART TCR 0x%x error 0x%x, SART ctrl 0x%x\n",
++           read32(dart_base + DART_TCR), read32(dart_base + DART_ERROR),
++           read32(nvmmu_base + NVMMU_SART_CTRL));
++}
++
++/*
++ * The previous OS leaves the port up and the controller shut down (SHN, SHST
++ * complete) but still enabled: CC 0x464001, CSTS 0x9. Before the port is
++ * cycled and the controller reset, stop it over the link it still has, the
++ * way iBoot's stop and Linux's nvme_dev_stop_after_shutdown() do: a normal
++ * shutdown first if it never had one (its flash also holds our root), then
++ * CC.EN and SHN clear, RDY = 0, bus mastering off.
++ *
++ * 0: stopped, was disabled already, or cannot be reached (then nothing can
++ * shut it down and the port cycle is all there is). -1: it is enabled and
++ * does not shut down or stop; nothing more is done to the port.
++ */
++static int s8003_stop_inherited_controller(void)
++{
++    printf("apcie-nvme: found: NVMe reset 0x%x port ctl 0x%x pwr 0x%x refclk 0x%x RC20 0x%x\n",
++           read32(rc_base + S8003_RC_NVME_MODE1), read32(rc_base + S8003_RC_PORT_CTL),
++           read32(rc_base + S8003_RC_PORT_PWR), read32(rc_base + S8003_RC_PORT_REFCLK),
++           read32(rc_base + S8003_RC_CTRL_STAT));
++    if (!s8003_port_on()) {
++        printf("apcie-nvme: port 0 is off, nothing inherited\n");
++        return 0;
++    }
++
++    u32 linksts = read32(port_base + S8003_PORT_LINKSTS), ltssm = s8003_ltssm();
++    if (!(linksts & BIT(0)) || ltssm < LTSSM_L0 || ltssm > LTSSM_L1_IDLE) {
++        printf("apcie-nvme: no inherited link (LINKSTS 0x%x LTSSM 0x%x): controller not reachable\n",
++               linksts, ltssm);
++        return 0;
++    }
++
++    u64 root = cfg_addr(0);
++    u32 rcmd = read32(root + 0x04), buses = read32(root + 0x18), win = read32(root + 0x20);
++    u32 sec = (buses >> 8) & 0xff;
++
++    printf("apcie-nvme: inherited root port: cmd 0x%x buses 0x%x window 0x%x LINKSTS 0x%x LTSSM "
++           "0x%x\n",
++           rcmd, buses, win, linksts, ltssm);
++    if (!sec) {
++        printf("apcie-nvme: inherited root port routes no bus: controller not reachable\n");
++        return 0;
++    }
++
++    u64 ep = cfg_addr(sec);
++    u32 ids = read32(ep);
++    u64 timeout = timeout_calculate(INHERITED_CFG_WAIT);
++    while ((ids & 0xffff) != 0x106b && !timeout_expired(timeout)) {
++        udelay(1000);
++        ids = read32(ep);
++    }
++    if ((ids & 0xffff) != 0x106b) {
++        printf("apcie-nvme: no inherited endpoint on bus %u (0x%08x): controller not reachable\n",
++               sec, ids);
++        return 0;
++    }
++
++    u32 ecmd = read32(ep + 0x04), bar0 = read32(ep + 0x10), bar1 = read32(ep + 0x14);
++    u64 pci = (bar0 & ~0xfUL) | (u64)bar1 << 32;
++    u64 base = (u64)(win & 0xfff0) << 16, limit = ((u64)(win >> 16 & 0xfff0) << 16) | 0xfffff;
++
++    printf("apcie-nvme: inherited endpoint: id 0x%08x cmd 0x%x BAR 0x%lx\n", ids, ecmd, pci);
++    warm_print_aer("inherited 01:00.0", ep);
++    if (pci < PCI_MEM || pci >= 0x100000000UL || pci < base || pci + 0x2000 > limit) {
++        printf("apcie-nvme: inherited BAR is not inside the root port's window: controller not "
++               "reachable\n");
++        return 0;
++    }
++    /* Memory decoding only; a BAR read without it is an SError */
++    set32(root + 0x04, 0x2);
++    set32(ep + 0x04, 0x2);
++    if (!(read32(root + 0x04) & 0x2) || !(read32(ep + 0x04) & 0x2)) {
++        printf("apcie-nvme: memory decoding does not switch on: controller not reachable\n");
++        return 0;
++    }
++
++    u64 bar = pci - PCI_MEM + CPU_MEM;
++    u32 cc = read32(bar + NVME_CC), csts = read32(bar + NVME_CSTS);
++    u32 shst = FIELD_GET(NVME_CSTS_SHST, csts);
++
++    printf("apcie-nvme: inherited controller: CC 0x%x CSTS 0x%x (EN %u SHN %u RDY %u CFS %u SHST "
++           "%u) boot-from-host 0x%x\n",
++           cc, csts, (u32)(cc & NVME_CC_EN), (u32)FIELD_GET(NVME_CC_SHN, cc),
++           (u32)(csts & NVME_CSTS_RDY), !!(csts & NVME_CSTS_CFS), shst,
++           read32(bar + ANS_REG_BFH));
++    if (cc == 0xffffffff || csts == 0xffffffff) {
++        printf("apcie-nvme: inherited controller does not answer: not reachable\n");
++        return 0;
++    }
++    if (!(cc & NVME_CC_EN) && !(csts & NVME_CSTS_RDY)) {
++        printf("apcie-nvme: inherited controller is disabled\n");
++        clear32(ep + 0x04, 0x4);
++        return 0;
++    }
++
++    if (!(csts & NVME_CSTS_CFS) && shst != NVME_CSTS_SHST_OK) {
++        if (!shst && (cc & NVME_CC_EN)) {
++            printf("apcie-nvme: inherited controller was never shut down: normal shutdown\n");
++            write32(bar + NVME_CC, (cc & ~NVME_CC_SHN) | FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORM));
++        }
++        if (poll32(bar + NVME_CSTS, NVME_CSTS_SHST, FIELD_PREP(NVME_CSTS_SHST, NVME_CSTS_SHST_OK),
++                   INHERITED_SHN_WAIT) < 0) {
++            printf("apcie-nvme: inherited shutdown does not complete (CC 0x%x CSTS 0x%x): port "
++                   "left as it is\n",
++                   read32(bar + NVME_CC), read32(bar + NVME_CSTS));
++            return -1;
++        }
++        cc = read32(bar + NVME_CC);
++    }
++
++    write32(bar + NVME_CC, cc & ~(NVME_CC_EN | NVME_CC_SHN));
++    int ret = poll32(bar + NVME_CSTS, NVME_CSTS_RDY, 0, INHERITED_STOP_WAIT);
++    csts = read32(bar + NVME_CSTS);
++    cc = read32(bar + NVME_CC);
++    if (ret < 0 || (cc & (NVME_CC_EN | NVME_CC_SHN))) {
++        printf("apcie-nvme: inherited controller did not stop (CC 0x%x CSTS 0x%x): port left as "
++               "it is\n",
++               cc, csts);
++        return -1;
++    }
++    clear32(ep + 0x04, 0x4);
++    printf("apcie-nvme: inherited controller stopped: CC 0x%x CSTS 0x%x, bus mastering off\n", cc,
++           csts);
++    return 0;
++}
++
++/*
++ * The start after an entry from a running OS. The cold sequence, with what
++ * that OS left different put right first: the PCIe clock (parked on the
++ * oscillator), the controller (shut down but enabled), and the controller's
++ * firmware (still holding that OS's session: reset in the first port cycle).
++ * Every stage prints its name; a failure prints the state before the teardown.
++ */
++static bool warm_init(void)
++{
++    warm_reset_pending = false;
++
++    STEP("PCIe clock");
++    if (warm_quiesce_pcie_clock() < 0) {
++        warm_dump();
++        return false;
++    }
++
++    STEP("apcie power");
++    /* Nothing in apcie may be read before it is powered: that faults. */
++    if (pmgr_adt_power_enable(APCIE_PATH) < 0) {
++        printf("apcie-nvme: failed to power apcie\n");
++        warm_dump();
++        return false;
++    }
++    powered = true;
++
++    if (is_s8003()) {
++        STEP("inherited controller");
++        if (s8003_stop_inherited_controller() < 0) {
++            /* Port, link and domains stay as they are: no reset of a
++             * controller that could not be shut down. */
++            warm_dump();
++            powered = false;
++            return false;
++        }
++        warm_reset_pending = true;
++    }
++
++    STEP("root complex");
++    if (soc->setup_common())
++        goto fail;
++    STEP("port 0 link");
++    if (soc->setup_link())
++        goto fail;
++    STEP("endpoint");
++    if (setup_endpoint())
++        goto fail;
++    STEP("NVMMU");
++    if (setup_nvmmu())
++        goto fail;
++    STEP("controller enable");
++    if (enable_controller())
++        goto fail;
++    printf("apcie-nvme: controller ready (CSTS 0x%x)\n", read32(BAR_CPU + NVME_CSTS));
++    STEP("queues");
++    if (create_io_queues())
++        goto fail;
++
++    initialized = true;
++    printf("apcie-nvme: initialized (warm entry), %u blocks per read\n", max_blocks);
++    return true;
++
++fail:
++    warm_dump();
++    STEP("shutdown after failure");
++    apcie_nvme_shutdown();
++    return false;
++}
++#endif
++
+ bool apcie_nvme_init(void)
+ {
+     if (initialized)
+@@ -1196,6 +1573,9 @@ bool apcie_nvme_init(void)
+         return false;
+     apcie_nvme_release_boot_from_host();
+ 
++#ifdef WARM_ENTRY
++    return warm_init();
++#else
+     /* Nothing in apcie may be read before it is powered: that faults. */
+     if (pmgr_adt_power_enable(APCIE_PATH) < 0) {
+         printf("apcie-nvme: failed to power apcie\n");
+@@ -1213,6 +1593,7 @@ bool apcie_nvme_init(void)
+     initialized = true;
+     printf("apcie-nvme: initialized\n");
+     return true;
++#endif
+ }
+ 
+ u32 apcie_nvme_max_blocks(void)
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index d8cd0c3..5c60bc2 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -426,6 +426,65 @@ static int clk_sources_restore(void)
+     return changed;
+ }
+ 
++/*
++ * The PCIe application clock alone (clock 49), for a storage start that runs
++ * before warm_quiesce(): the storage controller ends its enable in a fatal
++ * status while this clock runs from the 24 MHz oscillator.  Same rule and same
++ * write as the step above, for the one word.  1: restored.  0: it had the cold
++ * value already.  Negative: not restored, nothing or one word written.  The
++ * step above later finds the word cold and leaves it.
++ */
++#define CLK_ID_PCIE 49
++
++int warm_quiesce_pcie_clock(void)
++{
++    const struct clk_restore *clk = NULL;
++    const struct clk_source *src = NULL;
++    for (size_t i = 0; i < ARRAY_SIZE(clk_restores); i++)
++        if (clk_restores[i].chip_id == chip_id)
++            clk = &clk_restores[i];
++    for (size_t i = 0; clk && i < clk->count; i++)
++        if (clk->sources[i].id == CLK_ID_PCIE)
++            src = &clk->sources[i];
++
++    int adt_path[8];
++    u64 base;
++    if (!src || adt_path_offset_trace(adt, "/arm-io/pmgr", adt_path) < 0 ||
++        adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0) {
++        printf("warm quiesce: PCIe clock: no table entry or PMGR register block\n");
++        return -1;
++    }
++
++    u64 reg = base + src->reg;
++    u32 pll = read32(base + clk->plls[0]);
++    u32 old = read32(reg);
++    u32 cfg = old & ~(CLK_CFG_STOPPED | CLK_CFG_PENDING);
++    printf("warm quiesce: PCIe clock %u at %#lx is %#010x (cold %#010x), PLL0 %#010x\n", src->id,
++           reg, old, src->cold, pll);
++    if (cfg == src->cold && !(old & CLK_CFG_PENDING))
++        return 0;
++    if (cfg != src->parked || (old & CLK_CFG_PENDING) ||
++        (pll & (PLL_ENABLE | PLL_BYPASS | PLL_PENDING)) != PLL_ENABLE) {
++        printf("warm quiesce: PCIe clock: not parked, or PLL0 not running; nothing written\n");
++        return -1;
++    }
++
++    u32 val = (src->cold & ~CLK_CFG_KEEP) | (old & CLK_CFG_KEEP);
++    write32(reg, val);
++
++    u32 reads = 0;
++    u32 now;
++    do {
++        now = read32(reg);
++    } while ((now & CLK_CFG_PENDING) && ++reads < CLK_POLL_READS);
++    printf("warm quiesce: clock %u at %#lx: %#010x -> %#010x\n", src->id, reg, old, now);
++    if ((now & CLK_CFG_PENDING) || clk_cfg(reg) != val) {
++        printf("warm quiesce: clock %u: wrote %#010x, reads %#010x\n", src->id, val, now);
++        return -1;
++    }
++    return 1;
++}
++
+ /*
+  * Apple A9 (S8000/S8003), entered from iOS 16.
+  *
+diff --git a/src/warm_quiesce.h b/src/warm_quiesce.h
+index 050d6c1..8702fa5 100644
+--- a/src/warm_quiesce.h
++++ b/src/warm_quiesce.h
+@@ -29,4 +29,11 @@ struct warm_quiesce_step {
+  * hands the machine to the kernel, in place of the cold hardware init. */
+ void warm_quiesce(void);
+ 
++/*
++ * Puts back the PCIe application clock only, the one clock source the storage
++ * controller needs.  For a storage start that runs before warm_quiesce().
++ * 1: restored, 0: already cold, negative: not restored.
++ */
++int warm_quiesce_pcie_clock(void);
++
+ #endif
+-- 
+2.49.0
+

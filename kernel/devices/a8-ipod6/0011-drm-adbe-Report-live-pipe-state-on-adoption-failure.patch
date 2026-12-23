@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Berkay Kösebay <brkosebay@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:30:00 +0100
+Subject: [PATCH] drm/adbe: Report live pipe state on adoption failure
+
+The warm-entry loader certifies that the inherited display pipe is still
+scanning out immediately before entering Linux, but adoption can still fail
+before the driver takes ownership.  Snapshot the existing read-only adoption
+registers once and include them in the failure report so the first state
+transition can be identified without changing pipe behaviour.
+
+Also report both frame-counter samples when scanout stops advancing.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/gpu/drm/adbe/adbe_drv.c | 39 ++++++++++++++++++++++++++-------------
+ 1 file changed, 26 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/gpu/drm/adbe/adbe_drv.c b/drivers/gpu/drm/adbe/adbe_drv.c
+--- a/drivers/gpu/drm/adbe/adbe_drv.c
++++ b/drivers/gpu/drm/adbe/adbe_drv.c
+@@ -1793,26 +1793,39 @@ static int adbe_adopt(struct adbe *adbe)
+ {
+ 	struct device *dev = adbe->drm.dev;
+-	u32 base, stride, format;
+-	u16 frame;
++	u32 base, stride, raw_format, format, spds, valid, layers, status, inten;
++	u16 frame, frame_after;
+ 	int ret;
+ 
+-	format = readl(adbe->regs + ADP_FORMAT) & ~ADP_FORMAT_FLAGS;
+-	if ((readl(adbe->regs + ADP_SPDS) & 0xffff) != ADP_SPDS_VERSION ||
++	spds = readl(adbe->regs + ADP_SPDS);
++	raw_format = readl(adbe->regs + ADP_FORMAT);
++	format = raw_format & ~ADP_FORMAT_FLAGS;
++	valid = readl(adbe->regs + ADP_VALID);
++	layers = readl(adbe->regs + ADP_LAYERS);
++	status = readl(adbe->regs + ADP_STATUS);
++	base = readl(adbe->regs + ADP_BASE);
++	stride = readl(adbe->regs + ADP_STRIDE);
++	frame = readl(adbe->regs + ADP_FRAME);
++	inten = readl(adbe->regs + ADP_INTEN);
++	if ((spds & 0xffff) != ADP_SPDS_VERSION ||
+ 	    (format != 0xc6000 && format != 0xe4000) ||
+-	    !(readl(adbe->regs + ADP_VALID) & BIT(0)) ||
+-	    (readl(adbe->regs + ADP_LAYERS) & 0xf) != 1 ||
+-	    (readl(adbe->regs + ADP_STATUS) & ADP_ST_ERRORS))
++	    !(valid & BIT(0)) || (layers & 0xf) != 1 ||
++	    (status & ADP_ST_ERRORS)) {
++		dev_err(dev,
++			"adoption state: spds=%#x format=%#x valid=%#x layers=%#x status=%#x base=%#x stride=%#x frame=%#x inten=%#x\n",
++			spds, raw_format, valid, layers, status, base, stride,
++			frame, inten);
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "pipe is not running as iBoot leaves it\n");
++	}
+ 
+-	frame = readl(adbe->regs + ADP_FRAME);
+ 	msleep(50);
+-	if ((u16)readl(adbe->regs + ADP_FRAME) == frame)
++	frame_after = readl(adbe->regs + ADP_FRAME);
++	if (frame_after == frame)
+ 		return dev_err_probe(dev, -ENODEV,
+-				     "frame counter is not advancing\n");
++				     "frame counter is not advancing (%#x -> %#x, status=%#x)\n",
++				     frame, frame_after,
++				     readl(adbe->regs + ADP_STATUS));
+ 
+-	base = readl(adbe->regs + ADP_BASE);
+-	stride = readl(adbe->regs + ADP_STRIDE);
+ 	/*
+ 	 * With the display DART in bypass the plane base is the low half of
+ 	 * the boot framebuffer's physical address. Anything else means the
+-- 
+2.51.0

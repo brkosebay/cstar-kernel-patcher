@@ -1,0 +1,86 @@
+From 689d7ef63b2c5bbd45e53fcaa7cc8f6567c93d57 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Tue, 24 Nov 2026 14:56:18 +0100
+Subject: [PATCH 31/41] warm: n102: two flight breadcrumbs in the entry code
+
+The first jump from iOS 12.5.8 reaches the body's entry (the loader's CPU0
+trampoline leaves its marks) but the body records no stage. All-ones words at
++0x980 and +0x9c0 of the loader's trace page show whether the first
+instructions ran and whether the entry code got as far as C.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/start.S | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/src/start.S b/src/start.S
+index 7e0ed39..cd6232e 100644
+--- a/src/start.S
++++ b/src/start.S
+@@ -67,6 +67,11 @@ _vectors_start:
+ .type _start, @function
+ _start:
+     mov x19, x0
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++    /* Flight breadcrumb at +0x980 of the loader's trace page: the first instructions ran. */
++    mov x0, #0x980
++    bl warm_n102_crumb
++#endif
+ 
+     mov w0, 'm'
+ #ifdef WARM_ENTRY
+@@ -114,6 +119,11 @@ _start:
+     cmp x8, #0xc
+     beq start_el3
+ 
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++    /* Breadcrumb at +0x9c0: relocations applied, about to enter C. */
++    mov x0, #0x9c0
++    bl warm_n102_crumb
++#endif
+     mov x0, x19
+     mov x1, x20
+     bl _start_c
+@@ -332,8 +342,14 @@ warm_fault_restore:
+     /* Loader contract: the iOS loader checks and patches debug_putc at this
+      * fixed image offset (MBOOTS_M1N1_DEBUG_PUTC_OFF).  The assembler fails
+      * here if the code above ever grows past it. */
++#ifdef WARM_PLATFORM_N102
++    /* The iPod loader does not patch debug_putc (it pins the entry at 0x800 and finds the
++     * hand-off records by their magic), so the n102 body may use more room here. */
++    .org 0xb00
++#else
+     .org 0xab8
+ #endif
++#endif
+ .globl debug_putc
+ .type debug_putc, @function
+ debug_putc:
+@@ -393,3 +409,23 @@ warm_cstar_capture:
+ #endif
+ 
+ .pool
++
++#if defined(WARM_ENTRY) && defined(WARM_PLATFORM_N102)
++/* warm_n102_crumb(x0 = offset): store all-ones words at that offset of the loader's trace
++ * page (0x83f4f8000: the second-to-last page before the trampoline in the N102 video
++ * memory). The loader reads the page back after a reset. Kept out of the fixed-offset
++ * entry code above; clobbers x9, x10 and the link register only. */
++.globl warm_n102_crumb
++.type warm_n102_crumb, @function
++warm_n102_crumb:
++    movz x9, #0x8000
++    movk x9, #0x3f4f, lsl #16
++    movk x9, #0x8, lsl #32
++    add x9, x9, x0
++    mov x10, #-1
++    stp x10, x10, [x9]
++    stp x10, x10, [x9, #16]
++    dsb sy
++    ret
++.size warm_n102_crumb, . - warm_n102_crumb
++#endif
+-- 
+2.49.0
+

@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Berkay Kösebay <brkosebay@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 +0100
+Subject: [PATCH] soc: apple: aop: map the mailbox words for the warm handoff gate
+
+The warm handoff gate read the inbox and outbox control words at
+akf + 0x4008 and akf + 0x4020, but the "akf" resource is only 0x4000
+bytes long; those words belong to the separate mailbox device
+(mbox@210804000). The first boot with a valid certificate faulted in
+apple_aop_warm_gate() on the unmapped address.
+
+Map that mailbox block (akf start + 0x4000) privately and without
+requesting it, the same way the AOP-private SPI0 block is mapped, only
+when the handoff is in use, and read the two control words through it.
+The checked fault bits are unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/soc/apple/aop.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/apple/aop.c b/drivers/soc/apple/aop.c
+--- a/drivers/soc/apple/aop.c
++++ b/drivers/soc/apple/aop.c
+@@ -77,8 +77,16 @@
+ #define APPLE_AOP_INTC_ACK		0x0980
+ #define APPLE_AOP_INTC_SPI0		BIT(20)
+ #define APPLE_AOP_MBOX_FAULTS		GENMASK(19, 18)
+-#define APPLE_AOP_INBOX_CTRL		0x4008
+-#define APPLE_AOP_OUTBOX_CTRL		0x4020
++/*
++ * The mailbox block right after the 0x4000-byte "akf" window belongs to the
++ * separate mailbox device (mbox@210804000).  The handoff gate only reads its
++ * two control words through a private mapping, like m1n1 does at
++ * wrapper + 0x4008 and wrapper + 0x4020.
++ */
++#define APPLE_AOP_MBOX_OFFSET		0x4000
++#define APPLE_AOP_MBOX_SIZE		0x1000
++#define APPLE_AOP_INBOX_CTRL		0x008
++#define APPLE_AOP_OUTBOX_CTRL		0x020
+ #define APPLE_AOP_COPY_CHUNK		256
+ #define APPLE_AOP_QUIET_SAMPLES		31
+ 
+@@ -270,6 +278,7 @@
+ 	bool removing;
+ 
+ 	void __iomem *warm_spi0;
++	void __iomem *warm_mbox;
+ 	u32 warm_selected;
+ 	u32 warm_stable;
+ 	bool warm_handoff;
+@@ -284,8 +293,8 @@
+ 		return 0;
+ 	if ((readl(aop->akf + APPLE_AOP_CPU_CONTROL) & APPLE_AOP_CPU_CONTROL_RUN) ||
+ 	    readl(aop->control + APPLE_AOP_CONTROL_AUTO_BOOT) ||
+-	    ((readl(aop->akf + APPLE_AOP_INBOX_CTRL) |
+-	      readl(aop->akf + APPLE_AOP_OUTBOX_CTRL)) & APPLE_AOP_MBOX_FAULTS))
++	    ((readl(aop->warm_mbox + APPLE_AOP_INBOX_CTRL) |
++	      readl(aop->warm_mbox + APPLE_AOP_OUTBOX_CTRL)) & APPLE_AOP_MBOX_FAULTS))
+ 		return dev_err_probe(aop->dev, -EIO,
+ 				     "AOP handoff %s: wrapper left stopped state\n", stage);
+ 	fault0 = readl(aop->warm_spi0 + APPLE_AOP_SPI0_FAULT0);
+@@ -1179,6 +1188,12 @@
+ 					      APPLE_AOP_SPI0_SIZE);
+ 		if (!aop->warm_spi0)
+ 			return -ENOMEM;
++		/* Not requested: the mailbox driver owns this region. */
++		aop->warm_mbox = devm_ioremap(dev,
++					      aop->akf_base + APPLE_AOP_MBOX_OFFSET,
++					      APPLE_AOP_MBOX_SIZE);
++		if (!aop->warm_mbox)
++			return -ENOMEM;
+ 		aop->warm_handoff = true;
+ 		ret = apple_aop_warm_gate(aop, "probe");
+ 		if (ret)

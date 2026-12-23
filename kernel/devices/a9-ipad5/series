@@ -1,0 +1,8 @@
+0006-arm64-cstar-Put-the-Apple-A9-idle-controls-in-the-co.patch
+0001-cpufreq-apple-soc-Enable-S8003-APSC-left-disabled-by-a-previous-OS.patch
+0041-PCI-apple-h9p-Reset-the-S8003-storage-controller-whe.patch
+0039-power-supply-apple_tristar_charger-Resume-an-input-left-suspended-by-iOS.patch
+0025-soc-apple-aop-Finish-the-certified-iOS-warm-handoff.patch
+0026-soc-apple-aop-Map-the-mailbox-words-for-the-warm-handoff-gate.patch
+0002-drm-adbe-Report-live-pipe-state-on-adoption-failure.patch
+0003-nvme-pci-apple-ans-Report-the-boot-from-host-marker-.patch

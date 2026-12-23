@@ -1,0 +1,95 @@
+From d26acf1a48c8512bf77e6979bd9eafdbd3cb060f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sun, 22 Nov 2026 18:15:44 +0100
+Subject: [PATCH 22/41] warm: set physical scanout mode before DART bypass
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/fb.c | 41 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/src/fb.c b/src/fb.c
+index 9fdf421..d3067b5 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -542,6 +542,9 @@ void fb_set_active(bool active)
+ #define WARM_ADP_IOS_FORMAT  0x053e4001
+ #define WARM_ADP_COLD_INTEN  0x00000002
+ #define WARM_ADP_STATUS_ERR  0x00000a42
++#define WARM_ADP_STATUS_MISSED BIT(3)
++#define WARM_ADP_STATUS_APPLIED BIT(10)
++#define WARM_ADP_VALID_PA      BIT(12)
+ #define WARM_ADP_PARMST_BUSY 0x00000020
+ #define WARM_ADP_FIFO_BUSY   0x00001fff
+ #define WARM_ADP_PKT_ARMED   0xc0000000
+@@ -950,26 +953,51 @@ bool fb_warm_prepare_linux_scanout(void)
+ 
+     u16 token = (read32(warm_fb_adp + WARM_ADP_FRAME) + 1) & 0xffff;
+     u32 identity_base = (warm_fb_identity & ~WARM_ADP_TAG) | (base & WARM_ADP_TAG);
+-    write32(warm_fb_adp + WARM_ADP_PKT, WARM_ADP_PKT_ARMED | (4 << 16) | token);
++    u32 valid = read32(warm_fb_adp + WARM_ADP_VALID) | WARM_ADP_VALID_PA;
++    u32 stale = read32(warm_fb_adp + WARM_ADP_STATUS) &
++                (WARM_ADP_STATUS_ERR | WARM_ADP_STATUS_MISSED |
++                 WARM_ADP_STATUS_APPLIED);
++    if (stale)
++        write32(warm_fb_adp + WARM_ADP_STATUS, stale);
++    sysop("dsb sy");
++
++    /* Apple sets ADPCENAB.iomfb_pa when the plane base is a physical address.
++     * Move the format, base and address mode in one parameter-FIFO packet so
++     * the first fetch from the identity alias has an unambiguous address
++     * interpretation.  A register readback alone is not packet completion:
++     * require a fresh Applied indication before changing either DART TCR. */
++    write32(warm_fb_adp + WARM_ADP_PKT, WARM_ADP_PKT_ARMED | (6 << 16) | token);
+     write32(warm_fb_adp + WARM_ADP_PKT, 0x20010000 | WARM_ADP_FORMAT);
+     write32(warm_fb_adp + WARM_ADP_PKT, WARM_ADP_COLD_FORMAT);
+     write32(warm_fb_adp + WARM_ADP_PKT, 0x20010000 | WARM_ADP_BASE);
+     write32(warm_fb_adp + WARM_ADP_PKT, identity_base);
++    write32(warm_fb_adp + WARM_ADP_PKT, 0x20010000 | WARM_ADP_VALID);
++    write32(warm_fb_adp + WARM_ADP_PKT, valid);
+     sysop("dsb sy");
+ 
+     bool applied = false;
+     for (u32 i = 0; i < 100; i++) {
+-        if (read32(warm_fb_adp + WARM_ADP_BASE) == identity_base &&
+-            read32(warm_fb_adp + WARM_ADP_FORMAT) == WARM_ADP_COLD_FORMAT) {
++        u32 packet_status = read32(warm_fb_adp + WARM_ADP_STATUS);
++        if (packet_status & (WARM_ADP_STATUS_ERR | WARM_ADP_STATUS_MISSED)) {
++            printf("WARM fb handoff: cold plane packet failed status=%#x\n",
++                   packet_status);
++            return false;
++        }
++        if ((packet_status & WARM_ADP_STATUS_APPLIED) &&
++            read32(warm_fb_adp + WARM_ADP_BASE) == identity_base &&
++            read32(warm_fb_adp + WARM_ADP_FORMAT) == WARM_ADP_COLD_FORMAT &&
++            (read32(warm_fb_adp + WARM_ADP_VALID) & WARM_ADP_VALID_PA)) {
+             applied = true;
+             break;
+         }
+         mdelay(1);
+     }
+     if (!applied) {
+-        printf("WARM fb handoff: cold plane packet did not apply (%#x/%#x)\n",
++        printf("WARM fb handoff: cold plane packet did not apply (%#x/%#x/%#x status=%#x)\n",
+                read32(warm_fb_adp + WARM_ADP_BASE),
+-               read32(warm_fb_adp + WARM_ADP_FORMAT));
++               read32(warm_fb_adp + WARM_ADP_FORMAT),
++               read32(warm_fb_adp + WARM_ADP_VALID),
++               read32(warm_fb_adp + WARM_ADP_STATUS));
+         return false;
+     }
+ 
+@@ -993,7 +1021,8 @@ bool fb_warm_prepare_linux_scanout(void)
+     if ((d_after | s_after) & WARM_DART_TCR_MASK ||
+         (read32(warm_fb_adp + WARM_ADP_FRAME) & 0xffff) == verify_frame ||
+         read32(warm_fb_adp + WARM_ADP_BASE) != identity_base ||
+-        read32(warm_fb_adp + WARM_ADP_FORMAT) != WARM_ADP_COLD_FORMAT) {
++        read32(warm_fb_adp + WARM_ADP_FORMAT) != WARM_ADP_COLD_FORMAT ||
++        !(read32(warm_fb_adp + WARM_ADP_VALID) & WARM_ADP_VALID_PA)) {
+         /* The identity alias remains valid if translation has to be restored. */
+         write32(warm_fb_darts[0] + WARM_DART_TCR, d);
+         (void)read32(warm_fb_darts[0] + WARM_DART_TCR);
+-- 
+2.49.0
+

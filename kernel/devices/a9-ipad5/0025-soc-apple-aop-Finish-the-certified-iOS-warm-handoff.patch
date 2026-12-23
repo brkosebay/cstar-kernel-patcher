@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Berkay Kösebay <brkosebay@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 14:00:00 +0100
+Subject: [PATCH] soc: apple: aop: finish the certified iOS warm handoff
+
+The iOS-entered m1n1 path performs the proven wake16 SPI0 teardown and
+passes its selected/stable channel certificate through /chosen. Reuse
+the Linux warm-reboot post-copy contract: gate and verify the SRAM copy,
+observe 150 ms of quiet state, acknowledge the old SPI0 interrupt, reset
+the AOP-private INTC, and require a final clean gate before RUN.
+
+A missing, malformed or reasserted certificate refuses the start. The
+ordinary cold path is unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/soc/apple/aop.c | 193 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 192 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/apple/aop.c b/drivers/soc/apple/aop.c
+--- a/drivers/soc/apple/aop.c
++++ b/drivers/soc/apple/aop.c
+@@ -18,10 +18,12 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/completion.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/ktime.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -54,6 +56,32 @@
+ 
+ #define APPLE_AOP_CONTROL_AUTO_BOOT	0x0
+ 
++/* J71t iOS-to-Linux handoff, certified by m1n1 after the proven wake16
++ * teardown.  Linux owns the post-copy half of the same sequence. */
++#define APPLE_AOP_HANDOFF_VERSION	1
++#define APPLE_AOP_SPI0_PA		0x210100000ULL
++#define APPLE_AOP_SPI0_SIZE		0x1000
++#define APPLE_AOP_SPI0_SCM_LO		0x00c
++#define APPLE_AOP_SPI0_SCM_HI		0x010
++#define APPLE_AOP_SPI0_CH_BASE		0x100
++#define APPLE_AOP_SPI0_CH_STRIDE		0x080
++#define APPLE_AOP_SPI0_CH_CTL		0x00
++#define APPLE_AOP_SPI0_CH_DESC		0x18
++#define APPLE_AOP_SPI0_FAULT0		0x8d0
++#define APPLE_AOP_SPI0_FAULT1		0x8d4
++#define APPLE_AOP_SPI0_CH_RUN		BIT(0)
++#define APPLE_AOP_SPI0_CH_IDLE		BIT(1)
++#define APPLE_AOP_SPI0_CH_IRQ0		BIT(6)
++#define APPLE_AOP_SPI0_CH_IRQ1		BIT(8)
++#define APPLE_AOP_INTC_RESET		0x0808
++#define APPLE_AOP_INTC_ACK		0x0980
++#define APPLE_AOP_INTC_SPI0		BIT(20)
++#define APPLE_AOP_MBOX_FAULTS		GENMASK(19, 18)
++#define APPLE_AOP_INBOX_CTRL		0x4008
++#define APPLE_AOP_OUTBOX_CTRL		0x4020
++#define APPLE_AOP_COPY_CHUNK		256
++#define APPLE_AOP_QUIET_SAMPLES		31
++
+ /* Main image header: location of the boot argument key/value block */
+ #define APPLE_AOP_IMAGE_BOOTARGS_OFFSET	0x48
+ #define APPLE_AOP_IMAGE_BOOTARGS_SIZE	0x4c
+@@ -240,8 +268,130 @@
+ 	struct mutex children_lock; /* children, removing */
+ 	struct list_head children;
+ 	bool removing;
++
++	void __iomem *warm_spi0;
++	u32 warm_selected;
++	u32 warm_stable;
++	bool warm_handoff;
+ };
+ 
++static int apple_aop_warm_gate(struct apple_aop *aop, const char *stage)
++{
++	u32 fault0, fault1;
++	unsigned int channel;
++
++	if (!aop->warm_handoff)
++		return 0;
++	if ((readl(aop->akf + APPLE_AOP_CPU_CONTROL) & APPLE_AOP_CPU_CONTROL_RUN) ||
++	    readl(aop->control + APPLE_AOP_CONTROL_AUTO_BOOT) ||
++	    ((readl(aop->akf + APPLE_AOP_INBOX_CTRL) |
++	      readl(aop->akf + APPLE_AOP_OUTBOX_CTRL)) & APPLE_AOP_MBOX_FAULTS))
++		return dev_err_probe(aop->dev, -EIO,
++				     "AOP handoff %s: wrapper left stopped state\n", stage);
++	fault0 = readl(aop->warm_spi0 + APPLE_AOP_SPI0_FAULT0);
++	fault1 = readl(aop->warm_spi0 + APPLE_AOP_SPI0_FAULT1);
++	if (readl(aop->warm_spi0 + APPLE_AOP_SPI0_SCM_LO) ||
++	    readl(aop->warm_spi0 + APPLE_AOP_SPI0_SCM_HI) || fault0 || fault1)
++		return dev_err_probe(aop->dev, -EIO,
++				     "AOP handoff %s: SPI0 fault reasserted\n", stage);
++
++	for (channel = 0; channel < 16; channel++) {
++		void __iomem *base;
++		u32 ctl;
++
++		if (!(aop->warm_selected & BIT(channel)))
++			continue;
++		base = aop->warm_spi0 + APPLE_AOP_SPI0_CH_BASE +
++			APPLE_AOP_SPI0_CH_STRIDE * channel;
++		ctl = readl(base + APPLE_AOP_SPI0_CH_CTL);
++		if ((ctl & (APPLE_AOP_SPI0_CH_RUN | APPLE_AOP_SPI0_CH_IRQ0 |
++			    APPLE_AOP_SPI0_CH_IRQ1)) ||
++		    (!(ctl & APPLE_AOP_SPI0_CH_IDLE) &&
++		     !(aop->warm_stable & BIT(channel))) ||
++		    readl(base + APPLE_AOP_SPI0_CH_DESC) ||
++		    ((fault0 | fault1) & BIT(2 * channel)))
++			return dev_err_probe(aop->dev, -EIO,
++					     "AOP handoff %s: channel %u changed\n",
++					     stage, channel);
++	}
++	return 0;
++}
++
++static int apple_aop_warm_copy(struct apple_aop *aop, const u8 *image, size_t size)
++{
++	u32 chunk[APPLE_AOP_COPY_CHUNK / sizeof(u32)];
++	u64 last_sample = 0;
++	size_t done, n, offset;
++	int ret;
++
++	ret = apple_aop_warm_gate(aop, "pre-copy");
++	if (ret)
++		return ret;
++	for (done = 0; done < size; done += n) {
++		n = min_t(size_t, size - done, sizeof(chunk));
++		__iowrite32_copy(aop->sram + done, image + done, n / sizeof(u32));
++		if (ktime_get_boottime_ns() - last_sample >= 5 * NSEC_PER_MSEC ||
++		    done + n == size) {
++			ret = apple_aop_warm_gate(aop, "copy-write");
++			if (ret)
++				return ret;
++			last_sample = ktime_get_boottime_ns();
++		}
++	}
++	for (done = 0; done < size; done += n) {
++		n = min_t(size_t, size - done, sizeof(chunk));
++		__ioread32_copy(chunk, aop->sram + done, n / sizeof(u32));
++		if (memcmp(chunk, image + done, n))
++			return -EIO;
++		if (ktime_get_boottime_ns() - last_sample >= 5 * NSEC_PER_MSEC ||
++		    done + n == size) {
++			ret = apple_aop_warm_gate(aop, "copy-verify");
++			if (ret)
++				return ret;
++			last_sample = ktime_get_boottime_ns();
++		}
++	}
++	ret = apple_aop_warm_gate(aop, "after-copy");
++	if (ret)
++		return ret;
++	for (offset = size; offset + sizeof(u32) <= aop->sram_size;
++	     offset += sizeof(u32))
++		writel_relaxed(0, aop->sram + offset);
++	for (; offset < aop->sram_size; offset++)
++		writeb_relaxed(0, aop->sram + offset);
++	return 0;
++}
++
++static int apple_aop_warm_release(struct apple_aop *aop)
++{
++	unsigned int sample;
++	int ret;
++
++	if (!aop->warm_handoff)
++		return 0;
++	for (sample = 0; sample < APPLE_AOP_QUIET_SAMPLES; sample++) {
++		if (sample)
++			usleep_range(5000, 6000);
++		ret = apple_aop_warm_gate(aop, "quiet-window");
++		if (ret)
++			return ret;
++	}
++
++	writel(APPLE_AOP_INTC_SPI0, aop->akf + APPLE_AOP_INTC_ACK);
++	(void)readl(aop->akf + APPLE_AOP_INTC_ACK);
++	writel(1, aop->akf + APPLE_AOP_INTC_RESET);
++	(void)readl(aop->akf + APPLE_AOP_INTC_RESET);
++	writel(0, aop->akf + APPLE_AOP_INTC_RESET);
++	if (readl(aop->akf + APPLE_AOP_INTC_RESET))
++		return dev_err_probe(aop->dev, -EIO,
++				     "AOP handoff: INTC reset did not deassert\n");
++	ret = apple_aop_warm_gate(aop, "pre-run-final");
++	if (!ret)
++		dev_info(aop->dev,
++			 "AOP handoff: post-copy quiet/ack/reset passed; releasing firmware\n");
++	return ret;
++}
++
+ static bool apple_aop_is_started(struct apple_aop *aop)
+ {
+ 	return (readl(aop->akf + APPLE_AOP_CPU_CONTROL) & APPLE_AOP_CPU_CONTROL_RUN) ||
+@@ -426,6 +576,8 @@
+ 	ret = apple_aop_patch_bootargs(aop, image, main_fw->size, args, count);
+ 	if (ret)
+ 		dev_err(aop->dev, "unexpected boot arguments in %s: %d\n", main_name, ret);
++	else if (aop->warm_handoff)
++		ret = apple_aop_warm_copy(aop, image, main_fw->size);
+ 	else
+ 		apple_aop_write_sram(aop, image, main_fw->size);
+ 
+@@ -963,10 +1115,13 @@
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np = dev->of_node;
++	struct device_node *chosen;
+ 	struct property *prop;
+ 	struct apple_aop *aop;
+ 	struct resource *res;
+ 	u64 ecid;
++	u32 handoff_version = 0;
++	bool have_handoff = false;
+ 	int ret, i;
+ 
+ 	aop = devm_kzalloc(dev, sizeof(*aop), GFP_KERNEL);
+@@ -997,7 +1152,40 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (apple_aop_is_started(aop))
++	chosen = of_find_node_by_path("/chosen");
++	if (chosen &&
++	    of_property_read_u32(chosen, "apple,aop-handoff-version",
++				 &handoff_version) == 0 &&
++	    handoff_version == APPLE_AOP_HANDOFF_VERSION) {
++		ret = of_property_read_u32(chosen, "apple,aop-handoff-selected",
++					   &aop->warm_selected);
++		if (!ret)
++			ret = of_property_read_u32(chosen, "apple,aop-handoff-stable",
++						   &aop->warm_stable);
++		have_handoff = !ret;
++	}
++	of_node_put(chosen);
++	if (handoff_version &&
++	    (handoff_version != APPLE_AOP_HANDOFF_VERSION || !have_handoff ||
++	     !aop->hw->sram_window))
++		return dev_err_probe(dev, -EINVAL, "invalid AOP handoff certificate\n");
++	if (have_handoff && aop->hw->sram_window) {
++		if (ret || !(aop->warm_selected & BIT(3)) ||
++		    aop->warm_selected & ~GENMASK(15, 0) ||
++		    aop->warm_stable & ~aop->warm_selected)
++			return dev_err_probe(dev, -EINVAL,
++					     "invalid AOP handoff certificate\n");
++		aop->warm_spi0 = devm_ioremap(dev, APPLE_AOP_SPI0_PA,
++					      APPLE_AOP_SPI0_SIZE);
++		if (!aop->warm_spi0)
++			return -ENOMEM;
++		aop->warm_handoff = true;
++		ret = apple_aop_warm_gate(aop, "probe");
++		if (ret)
++			return ret;
++		dev_info(dev, "AOP handoff certificate v1 selected=%#x stable=%#x\n",
++			 aop->warm_selected, aop->warm_stable);
++	} else if (apple_aop_is_started(aop))
+ 		return dev_err_probe(dev, -EBUSY,
+ 				     "already started; the AOP starts once per boot\n");
+ 
+@@ -1041,6 +1229,9 @@
+ 
+ 	writel(APPLE_AOP_IRQ_MASK_ALL, aop->akf + APPLE_AOP_IRQ_MASK_SET);
+ 	writel(APPLE_AOP_IRQ_INBOX | APPLE_AOP_IRQ_OUTBOX, aop->akf + APPLE_AOP_IRQ_MASK_CLEAR);
++	ret = apple_aop_warm_release(aop);
++	if (ret)
++		goto err_halt;
+ 
+ 	/*
+ 	 * From here on, the firmware is consumed until the next boot. The
+

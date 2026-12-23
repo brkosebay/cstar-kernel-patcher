@@ -1,0 +1,78 @@
+From be6064ee5b9256ed76aa8cd31b16af0220168100 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 13:50:57 +0100
+Subject: [PATCH 09/41] warm: Restore the PMGR save latch before Linux
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_quiesce.c | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 5c60bc2..3974ff2 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -160,6 +160,51 @@ static int sio_cpu_stop(void)
+ }
+ #endif
+ 
++/*
++ * AppleS8000PMGR save/restore latch.
++ *
++ * The iOS halt/save path calls vtable +0x8d0 with 1 immediately before it
++ * parks the PMGR clock tree.  AppleS8000PMGR's implementation performs a
++ * read-modify-write of PMGR + 0x9c080, setting bit 31 and preserving every
++ * other bit.  Its restoreHW override calls the same virtual with 0 and thus
++ * clears only bit 31.  A warm entry runs after save without running restore,
++ * so it inherits the set bit.
++ *
++ * The C* GPU flight measured about 23.5 MHz of effective ALU throughput
++ * (the 24 MHz reference clock) at both GPC states 1 and 4 even though the
++ * state request and voltage rails changed correctly.  Restore exactly the
++ * one Apple restore action missing from that path; the bit's hardware name
++ * is not claimed here.
++ *
++ * Evidence: iOS 16.7.10 j71t kernelcache functions 0xfffffff005e926ac
++ * (vtable +0x8d0), 0xfffffff005e914b0 (save) and 0xfffffff005e91508
++ * (restoreHW).
++ */
++#define PMGR_SAVE_LATCH_REG 0x9c080
++#define PMGR_SAVE_LATCH_BIT BIT(31)
++
++static int pmgr_save_latch_restore(void)
++{
++    int adt_path[8];
++    u64 base;
++    if (adt_path_offset_trace(adt, "/arm-io/pmgr", adt_path) < 0 ||
++        adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0) {
++        printf("warm quiesce: PMGR save latch: no /arm-io/pmgr register block, skipped\n");
++        return -1;
++    }
++
++    u64 reg = base + PMGR_SAVE_LATCH_REG;
++    u32 old = read32(reg);
++    printf("warm quiesce: PMGR save latch %#lx is %#010x\n", reg, old);
++    if (!(old & PMGR_SAVE_LATCH_BIT))
++        return 0;
++
++    write32(reg, old & ~PMGR_SAVE_LATCH_BIT);
++    u32 now = read32(reg);
++    printf("warm quiesce: PMGR save latch %#010x -> %#010x\n", old, now);
++    return (now & PMGR_SAVE_LATCH_BIT) ? -1 : 1;
++}
++
+ /*
+  * PMGR voltage sequencer hold.
+  *
+@@ -497,6 +542,7 @@ static const struct warm_quiesce_step steps_s8000[] = {
+     {"SmartIO CPU stopped", sio_cpu_stop},
+ #endif
+     {"Voltage sequencer hold released", seq_hold_release},
++    {"PMGR save latch restored", pmgr_save_latch_restore},
+     {"Clock sources restored", clk_sources_restore},
+ };
+ 
+-- 
+2.49.0
+

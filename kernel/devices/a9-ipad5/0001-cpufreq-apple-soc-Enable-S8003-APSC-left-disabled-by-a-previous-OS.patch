@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Berkay Kosebay <berkay@orchardlinux.org>
+Date: Sun, 22 Nov 2026 22:30:00 +0100
+Subject: [PATCH] cpufreq: apple-soc: Enable S8003 APSC left disabled by a
+ previous OS
+
+The regular boot firmware leaves the A9 CPU cluster's APSC handoff in the
+state expected by Linux.  A kernel entered from a running iOS inherits the
+state left by iOS instead.  The normal cpufreq driver can update the
+requested P-state while the hardware continues to deliver the APSC state-2
+clock.
+
+The fix is keyed on the state that is found, not on how the kernel was
+built or entered: on an S8003, report the command and status registers.
+If APSC is already enabled (every boot through m1n1, which enables it),
+change nothing.  Otherwise perform the same small sequence as cold m1n1:
+enter state 2, clear APSC-disable, wait for the APSC transition, and enter
+state 7.  Every wait is bounded and a failure is reported without retrying.
+
+This deliberately does not touch PMGR voltage control or PSINFO.  The warm
+m1n1 path already validates and releases the voltage sequencer before Linux
+entry.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kosebay <berkay@orchardlinux.org>
+---
+ drivers/cpufreq/apple-soc-cpufreq.c | 93 +++++++++++++++++++++++++++++
+ 1 file changed, 93 insertions(+)
+
+diff --git a/drivers/cpufreq/apple-soc-cpufreq.c b/drivers/cpufreq/apple-soc-cpufreq.c
+index d705d403cb54..2b6b207a8f07 100644
+--- a/drivers/cpufreq/apple-soc-cpufreq.c
++++ b/drivers/cpufreq/apple-soc-cpufreq.c
+@@ -31,6 +31,11 @@
+ #define APPLE_DVFS_CMD_PS1			GENMASK(4, 0)
+ #define APPLE_DVFS_CMD_PS1_SHIFT		0
+ 
++#define APPLE_DVFS_CMD_APSC_DISABLE		BIT_ULL(22)
++#define APPLE_DVFS_CMD_APSC_BUSY		BIT_ULL(7)
++#define APPLE_DVFS_S8003_APSC_PSTATE		2
++#define APPLE_DVFS_S8003_DEFAULT_PSTATE		7
++
+ /* Same timebase as CPU counter (24MHz) */
+ #define APPLE_DVFS_LAST_CHG_TIME	0x38
+ 
+@@ -168,6 +173,90 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
+ 	return 0;
+ }
+ 
++static int apple_soc_cpufreq_set_pstate_wait(void __iomem *reg_base,
++					     const struct apple_soc_cpufreq_info *info,
++					     unsigned int pstate)
++{
++	u64 reg;
++
++	if (readq_poll_timeout_atomic(reg_base + APPLE_DVFS_CMD, reg,
++				      !(reg & APPLE_DVFS_CMD_BUSY), 2,
++				      APPLE_DVFS_TRANSITION_TIMEOUT))
++		return -ETIMEDOUT;
++	if (((reg & info->ps1_mask) >> info->ps1_shift) == pstate)
++		return 0;
++
++	reg &= ~info->ps1_mask;
++	reg |= (u64)pstate << info->ps1_shift;
++	if (info->has_ps2)
++		FIELD_MODIFY(APPLE_DVFS_CMD_PS2, &reg, pstate);
++	reg |= APPLE_DVFS_CMD_SET;
++	writeq_relaxed(reg, reg_base + APPLE_DVFS_CMD);
++
++	if (readq_poll_timeout_atomic(reg_base + APPLE_DVFS_CMD, reg,
++				      !(reg & APPLE_DVFS_CMD_BUSY), 2,
++				      APPLE_DVFS_TRANSITION_TIMEOUT))
++		return -ETIMEDOUT;
++
++	return 0;
++}
++
++static int apple_soc_cpufreq_enable_apsc_s8003(struct device *dev,
++						     void __iomem *reg_base,
++						     const struct apple_soc_cpufreq_info *info)
++{
++	u64 before, reg, after;
++	u32 status_before, status_after;
++	int ret;
++
++	/* Keyed on the state found, not on how the kernel was entered. */
++	if (!of_machine_is_compatible("apple,s8003"))
++		return 0;
++
++	before = readq_relaxed(reg_base + APPLE_DVFS_CMD);
++	status_before = readl_relaxed(reg_base + APPLE_DVFS_STATUS);
++	dev_info(dev, "CPU DVFS before: cmd=%016llx status=%08x apsc_disabled=%u\n",
++		 before, status_before, !!(before & APPLE_DVFS_CMD_APSC_DISABLE));
++
++	/* A clean handoff needs no write at all. */
++	if (!(before & APPLE_DVFS_CMD_APSC_DISABLE)) {
++		dev_info(dev, "CPU DVFS: APSC already enabled; leaving hardware unchanged\n");
++		return 0;
++	}
++
++	ret = apple_soc_cpufreq_set_pstate_wait(reg_base, info,
++						 APPLE_DVFS_S8003_APSC_PSTATE);
++	if (ret) {
++		dev_err(dev, "CPU DVFS: state-2 request timed out\n");
++		return ret;
++	}
++
++	reg = readq_relaxed(reg_base + APPLE_DVFS_CMD);
++	reg &= ~APPLE_DVFS_CMD_APSC_DISABLE;
++	writeq_relaxed(reg, reg_base + APPLE_DVFS_CMD);
++	if (readq_poll_timeout_atomic(reg_base + APPLE_DVFS_CMD, reg,
++				      !(reg & APPLE_DVFS_CMD_APSC_BUSY), 2,
++				      APPLE_DVFS_TRANSITION_TIMEOUT)) {
++		dev_err(dev, "CPU DVFS: APSC release timed out, cmd=%016llx\n",
++			reg);
++		return -ETIMEDOUT;
++	}
++
++	ret = apple_soc_cpufreq_set_pstate_wait(reg_base, info,
++						 APPLE_DVFS_S8003_DEFAULT_PSTATE);
++	if (ret) {
++		dev_err(dev, "CPU DVFS: state-7 request timed out\n");
++		return ret;
++	}
++
++	after = readq_relaxed(reg_base + APPLE_DVFS_CMD);
++	status_after = readl_relaxed(reg_base + APPLE_DVFS_STATUS);
++	dev_warn(dev, "CPU DVFS after: cmd=%016llx status=%08x apsc_disabled=%u\n",
++		 after, status_after, !!(after & APPLE_DVFS_CMD_APSC_DISABLE));
++
++	return 0;
++}
++
+ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
+ 					unsigned int index)
+ {
+@@ -259,6 +348,10 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
+ 		goto out_free_priv;
+ 	}
+ 
++	ret = apple_soc_cpufreq_enable_apsc_s8003(cpu_dev, reg_base, info);
++	if (ret)
++		goto out_iounmap;
++
+ 	ret = dev_pm_opp_of_cpumask_add_table(policy->cpus);
+ 	if (ret < 0) {
+ 		dev_err(cpu_dev, "%s: failed to add OPP table: %d\n", __func__, ret);
+-- 
+2.51.0

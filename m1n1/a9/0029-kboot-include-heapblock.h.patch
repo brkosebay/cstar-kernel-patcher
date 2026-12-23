@@ -1,0 +1,26 @@
+From 66fca6341cb9e637978514e0df3a6248885ffea5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Mon, 23 Nov 2026 15:17:37 +0100
+Subject: [PATCH 29/30] kboot: include heapblock.h
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 64ce6d0..9a37fb1 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -32,6 +32,7 @@
+ #include "utils.h"
+ #include "warm_debug.h"
+ #include "warm_quiesce.h"
++#include "heapblock.h"
+ #include "xnuboot.h"
+ 
+ #include "libfdt/libfdt.h"
+-- 
+2.49.0
+

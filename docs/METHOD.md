@@ -1,0 +1,182 @@
+# Starting Linux from a running iOS on Apple A9 and A8
+
+Last checked against our flight records on 23 December 2026.
+
+This describes how the iPad 5 (iPad6,11 / J71t, Apple A9, iOS 16.7.10) leaves a
+running, jailbroken iOS and runs Orchard Linux, without DFU mode. The iPod
+touch 6 (N102, Apple A8, iOS 12.5.8) uses the same method and is less far along;
+its differences are in the last section.
+
+Each claim is marked: **[device]** measured on the device, **[static]** read from
+code or a disassembly, **[design]** written but not yet run.
+
+## What works and what does not
+
+iPad 5, A9:
+
+- A tap in an app on the jailbroken iPad starts Linux with no cable attached.
+  First run 21 November 2026 **[device]**. It was not complete at that point;
+  see the open list.
+- Orchard kernel with one extra config option, both cores, systemd on the
+  installed root on NVMe (ext4, read-write) **[device, 22 November]**.
+- GPU, Wi-Fi, Bluetooth, touch, cpufreq, battery gauge and charger detection
+  work **[device]**. Most of that needs no driver change because m1n1 puts the
+  hardware back first; several drivers do carry a patch for the start from iOS
+  (see "Hardware after iOS").
+- Two-core soak: 11.15 million monitor handshakes in 8,673 s **[device,
+  19 November]**. That kernel still had the FP-state bug described below; the
+  fixed kernel passed 8,368 checksum rounds with no bad result **[device]**.
+
+Open on the A9:
+
+- The AOP (always-on processor) crashed on the 22 November flight. A fix is
+  written and not flown.
+- The native display driver declines the pipe iOS left running; the screen runs
+  on the simple framebuffer.
+- No sound cards. Suspend is built and not flown. No restart into another
+  kernel.
+- The daily Orchard kernel does not carry the option yet. One branch that serves
+  both the DFU start and the iOS start is built and not flown.
+- The cost of a handshake in Linux is not measured. Do not quote a figure.
+
+## The problem
+
+On A7 to A9, iBoot loads a monitor at EL3 (WatchTower, also called KPP) before
+XNU. It cannot be removed from a running system, and it keeps running after iOS
+is gone. It does three things that matter **[static, A9 monitor of 16.7.10]**:
+
+1. On every IRQ that passes through EL3 it turns FP off for user space
+   (`CPACR_EL1 = 0x100000`), records that core's `TTBR1_EL1`, and arms a trap on
+   the next access to `CPACR_EL1`.
+2. When the kernel writes `CPACR_EL1` (XNU does this to turn FP back on), the
+   write traps to the monitor. On about one trap in eight it compares
+   `SCTLR_EL1[31:0]`, `TCR_EL1`, the raw `TTBR1_EL1` and `VBAR_EL1` with the
+   values XNU had at lockdown. On other traps it walks one step of the page
+   tables under `TTBR1`, or hashes part of the protected kernel pages.
+3. A failed check sets a flag that never clears. From then on every handshake is
+   refused and user space has no FP for the rest of that boot.
+
+`TTBR0_EL1` and `MAIR_EL1` are never read. The value written to `CPACR_EL1` is
+never read either; only the access matters.
+
+So a kernel that takes over from XNU must keep XNU's `TTBR1`, `TCR` and `SCTLR`
+values, must show XNU's `VBAR` at the moment of the handshake, must leave XNU's
+protected pages and page tables intact, and must do the handshake itself.
+
+## The answer: C\*
+
+Linux runs as a tenant of XNU's own root page table **[device]**.
+
+- **Same registers.** `TTBR1_EL1`, `TCR_EL1` and `SCTLR_EL1` keep XNU's exact
+  values for the life of the system, on every core.
+- **Linux in the free slots.** XNU's root table has 8 slots on the A9 (16K
+  pages, 36 bits per slot) and uses three. Linux puts its kernel mappings in the
+  others. `CONFIG_ARM64_CSTAR` changes the VA layout, the early mapper and the
+  places that assume Linux owns the root.
+- **Rules for Linux's tables** (the monitor walks all slots): table pages must
+  lie inside the memory window XNU was booted with, every leaf has UXN set, no
+  block at level 1, no level-3 entry of type `0b01`.
+- **Own vectors, except at the handshake.** Linux uses its own `VBAR_EL1`. The
+  handshake gate masks interrupts, sets `VBAR_EL1` to XNU's value, executes
+  exactly `msr cpacr_el1, x0`, and restores `VBAR_EL1`.
+- **Lazy handshake.** The gate runs on the user-space FP trap (ESR class 0x07),
+  then the trapped instruction is retried. There is no other read or write of
+  `CPACR_EL1` in the kernel; a build check fails the image if one appears.
+- **FP state.** The monitor uses SIMD registers during its checks and does not
+  preserve them. The kernel saves the user FP state and drops it from the CPU
+  before the handshake, with preemption off. Without this about 1 % of checksum
+  runs were wrong **[device]**.
+- **Off under C\*:** KPTI, kexec, CPU hotplug.
+
+Cost in memory: XNU's kernel image, its root page and every table page reachable
+from XNU's three slots stay reserved, about 45 MB **[device]**. m1n1 passes them
+to Linux as a bitmap, one bit per page.
+
+## The sequence
+
+1. **Access.** The user jailbreaks (Dopamine on the iPad). The loader takes
+   kernel read, write and allocation from the jailbreak. It ships no exploit.
+2. **Stage.** m1n1 and Apple's device tree are held in wired memory.
+3. **Park CPU1.** See below.
+4. **Leave XNU.** The loader hooks XNU's own shutdown path at three or four
+   places and records the original bytes in a checksummed record. Then it asks
+   iOS to restart. XNU shuts its drivers down and, at the last step, jumps to a
+   small routine that turns the MMU off, copies m1n1 to its place and enters it.
+5. **m1n1 (Orchard's, with a warm entry).** It records `TTBR1`, `TCR`, `SCTLR`
+   and `VBAR` first, keeps XNU's translation settings while it runs, restores
+   the hooked places from the record, builds the bitmap of pages to keep, and
+   puts the hardware back in the state iBoot leaves (next section). It runs
+   Orchard's normal device-tree preparation and adds the C\* properties.
+6. **Kernel.** Loaded from the boot entry on NVMe, placed away from the kept
+   pages, and started.
+
+The hooked places must be restored before Linux runs for long. The monitor
+hashes those pages; with the hooks left in, runs failed after 190,000 to 300,000
+handshakes **[device]**. One full pass of the monitor over its pages takes about
+1.27 million handshakes, so a short clean run proves nothing.
+
+## CPU1
+
+The reset address of each core is locked to the monitor, so a core that has been
+powered off cannot be started at our code. CPU1 is therefore never powered off
+**[device]**:
+
+1. The loader asks XNU to take CPU1 offline the normal way (`processor_exit`).
+   XNU moves its work away and removes it from the scheduler.
+2. Just before the platform driver would cut power, XNU calls a method on the
+   CPU object. For CPU1 only, that method points at our routine.
+3. CPU1 goes to an identity-mapped holding pen, turns its MMU and caches off,
+   writes "parked" into a mailbox in physical memory and waits.
+4. The loader puts the CPU object back as it was.
+5. m1n1 gives CPU1 a stack and an entry address through the mailbox and wakes
+   it. CPU1 joins m1n1's normal table of waiting cores and Linux starts it the
+   usual way.
+
+In Linux, CPU1 makes no `CPACR_EL1` access during bring-up. Its first handshake
+is its first user-space FP trap, through the same gate as CPU0.
+
+## Hardware after iOS
+
+The design rule: one place for these fixes. m1n1's warm entry puts the machine
+back in the state iBoot leaves, from data per device, and the drivers stay as
+they are for a start from DFU. A driver patch is the last resort, for state
+m1n1 cannot produce (the SEP cannot be restarted, so its driver must attach to
+a running one).
+
+We are not there yet. On the A9 the kernel series still has patches for the
+idle controls, cpufreq, the AOP, the PCIe storage controller, the charger and
+the display. The plan is to move them: register state into m1n1, coprocessors
+(AOP, SmartIO) by reloading their firmware from m1n1, the display by matching
+iBoot's state. None of that is flown. What iOS leaves behind on the A9, and
+today's fix **[device unless marked]**:
+
+| Hardware | What iOS leaves | Fix | Where |
+|---|---|---|---|
+| NVMe | PCIe clock parked on 24 MHz, three PLLs off; the controller fails its first read of host memory | restore the clocks | m1n1 |
+| GPU | hold bits set in the voltage sequencer; the SoC locks up when the GPU starts | release them | m1n1 |
+| GPIO | ten pins armed as interrupts; one stormed CPU0 | disarm them | m1n1 |
+| CPU idle | idle controls differ from the cold values; first deep idle never returns | write the cold values on each core | kernel |
+| cpufreq | voltage controller left off | re-enable | kernel [design] |
+| Touch | needs calibration data from the device tree step | run Orchard's normal step | m1n1 |
+| Charger | input limit from the wrong USB identity | use Orchard's identity | m1n1 |
+| SmartIO | still running | stop step written, not confirmed | m1n1 [design] |
+| AOP | still running | warm handoff in the driver; crashed on the last flight | kernel, open |
+| Display | pipe left running | simple framebuffer works; native driver declines | open |
+
+## Differences on the A8 (iPod touch 6)
+
+- 4K pages, 38-bit addresses, a root table of 256 slots of 1 GiB. XNU uses 18
+  of them **[static, device]**.
+- The monitor accepts 2 MiB blocks and rejects 1 GiB blocks **[static]**.
+- The loader (Amethyst's kernel access) writes no kernel code; it redirects the
+  saved state of CPU0 **[device]**.
+- State on 25 November: Linux starts from iOS to a shell over USB on one core,
+  from RAM; later the same day the display driver took over the screen and PCIe
+  enumerated **[device]**. Open: storage, the second core, install. A computer is
+  still needed on the iPod.
+
+## A different chip
+
+The A10 and A11 have no such monitor. A hardware lock (KTRR) protects kernel
+code instead, and the reset path re-applies it. This method does not carry over;
+that work is separate and not solved.

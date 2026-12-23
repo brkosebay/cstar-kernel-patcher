@@ -1,0 +1,142 @@
+From eb63c494fa3f62c4f871a42f1c9490ea70ed403c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Thu, 19 Nov 2026 15:59:34 +0100
+Subject: [PATCH 04/41] warm: Stop the SmartIO coprocessor the previous OS left
+ running
+
+iBoot never starts the SmartIO CPU; iOS leaves it running, and the kernel's
+driver refuses a running one after its power-domain reset fails to clear the
+run bit.  Clear the run bit of the CPU control register, as iOS's
+AppleA7IOP::setCPURun(false) and the kernel driver's own stop do, and switch
+the firmware window off.  The power state is read first: the register block
+answers only while its domain is active.
+
+WARM_SIO_STOP=0 builds the body without this step.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ Makefile           |  7 ++++-
+ src/warm_quiesce.c | 72 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 78 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 6ac9122..bee9d11 100644
+--- a/Makefile
++++ b/Makefile
+@@ -69,9 +69,14 @@ BASE_CFLAGS := -O2 -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
+ 
+ # WARM_ENTRY=1 builds the body that the iOS-side loader starts from running
+ # iOS (EL1, under the resident monitor) instead of from iBoot/pongoOS.  It is a
+-# different image from the normal one; see src/warm_entry.h.
++# different image from the normal one; see src/warm_quiesce.h and the
++# WARM_ENTRY blocks in src/main.c.
+ ifeq ($(WARM_ENTRY),1)
+ BASE_CFLAGS += -DWARM_ENTRY
++# WARM_SIO_STOP=0 leaves the SmartIO coprocessor as the previous OS had it
++ifeq ($(WARM_SIO_STOP),0)
++BASE_CFLAGS += -DWARM_NO_SIO_STOP
++endif
+ endif
+ 
+ CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index c500c02..91a5f65 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -2,6 +2,7 @@
+ 
+ #include "warm_quiesce.h"
+ #include "adt.h"
++#include "pmgr.h"
+ #include "soc.h"
+ #include "types.h"
+ #include "utils.h"
+@@ -91,6 +92,74 @@ static int gpio_irqs_off(void)
+     return failed ? -1 : changed;
+ }
+ 
++/*
++ * SmartIO coprocessor.
++ *
++ * iBoot never starts the SmartIO CPU; iOS does, and leaves it running.  The
++ * kernel's driver loads its own firmware into a stopped CPU and gives up on a
++ * running one: the power-domain reset it tries first does not clear the run
++ * bit (iPad 5, entered from iOS 16.7.10: "SmartIO CPU is already running").
++ *
++ * Stop it the way iOS (AppleA7IOP::setCPURun(false)) and the kernel's driver
++ * stop it: clear the run bit of the CPU control register.  Then switch the
++ * firmware window off, as it is before anything has mapped an image.  The
++ * register block answers only while its power domain is active, so that is
++ * checked first; a domain that is not active has no running CPU.
++ */
++#define SIO_REMAP_ENABLE 0x38
++#define SIO_CPU_CONTROL  0x44
++#define SIO_CPU_RUN      BIT(4)
++#define PS_ACTIVE        0xf
++
++#ifndef WARM_NO_SIO_STOP
++static int sio_cpu_stop(void)
++{
++    static const char path[] = "/arm-io/sio";
++    int adt_path[8];
++    int node = adt_path_offset_trace(adt, path, adt_path);
++    if (node < 0)
++        return 0;
++
++    u64 base;
++    u32 len = 0;
++    const u32 *gates = adt_getprop(adt, node, "clock-gates", &len);
++    if (adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0 || !gates || len < sizeof(u32)) {
++        printf("warm quiesce: %s: no register block or clock gates, skipped\n", path);
++        return -1;
++    }
++    for (size_t i = 0; i < len / sizeof(u32); i++) {
++        u32 raw;
++        int ret = pmgr_get_ps_raw(gates[i], &raw);
++        if (ret > 0)
++            continue;
++        if (ret < 0) {
++            printf("warm quiesce: %s: power state %u not readable, skipped\n", path, gates[i]);
++            return -1;
++        }
++        if (pmgr_ps_actual(raw) != PS_ACTIVE) {
++            printf("warm quiesce: %s: power state %u is %#x (not active), CPU cannot run\n", path,
++                   gates[i], raw);
++            return 0;
++        }
++    }
++
++    u32 control = read32(base + SIO_CPU_CONTROL);
++    if (!(control & SIO_CPU_RUN)) {
++        printf("warm quiesce: %s: CPU control %#x, not running\n", path, control);
++        return 0;
++    }
++
++    printf("warm quiesce: %s: CPU control %#x, running; stopping\n", path, control);
++    write32(base + SIO_CPU_CONTROL, control & ~SIO_CPU_RUN);
++    u32 now = read32(base + SIO_CPU_CONTROL);
++    u32 remap = read32(base + SIO_REMAP_ENABLE);
++    write32(base + SIO_REMAP_ENABLE, 0);
++    printf("warm quiesce: %s: CPU control %#x -> %#x, firmware window enable %#x -> %#x\n", path,
++           control, now, remap, read32(base + SIO_REMAP_ENABLE));
++    return (now & SIO_CPU_RUN) ? -1 : 1;
++}
++#endif
++
+ /*
+  * Apple A9 (S8000/S8003), entered from iOS 16.
+  *
+@@ -99,6 +168,9 @@ static int gpio_irqs_off(void)
+  */
+ static const struct warm_quiesce_step steps_s8000[] = {
+     {"GPIO interrupt modes off", gpio_irqs_off},
++#ifndef WARM_NO_SIO_STOP
++    {"SmartIO CPU stopped", sio_cpu_stop},
++#endif
+ };
+ 
+ static const struct {
+-- 
+2.49.0
+

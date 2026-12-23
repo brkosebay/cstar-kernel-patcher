@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 13:10:36 +0100
+Subject: [PATCH] PCI: apple-h9p: Reset the S8003 storage controller when
+ entered from a running system
+
+A kernel that is started from a running iOS finds the storage port up and
+the NVMe controller shut down by iOS but still enabled. The probe power
+cycles the port, the link trains and the controller enumerates, but its
+next enable ends in a fatal status: CSTS 0x2, CFS set and RDY clear,
+within the 5 s the ANS glue waits for RDY. From a cold boot the same
+sequence works.
+
+The power cycle of the port and PERST# reset the link and the
+endpoint's configuration space. The controller's own reset is another
+signal, bit 0 of the root complex register 0x24, which this driver
+knows as the second NVMe mode register and only ever sets. iOS calls it
+the NVMe reset (APCIEPortControl: "Can't assert NVMe reset while port
+is enabled"; 0 asserts it, 1 releases it). On a cold boot nothing has
+released it before the port is brought up for the first time, so the
+write of 1 is what starts the controller's firmware; this is inferred
+from the PCIe power domains being off until then, the register has not
+been read on a device in either state. After iOS it is already
+released, the write of 1 changes nothing, and the firmware carries on
+with the state of the iOS session.
+
+When iOS restarts the controller in place
+(AppleNVMeUpdateUC::FirmwareActivate, iPad6,11 16.7.x) it shuts the
+controller down, disables the port, asserts the NVMe reset, releases it,
+enables the port and initializes the controller. Do the same in the
+storage port's power cycle: with the port off, hold the controller in
+reset for 10 ms before the NVMe mode writes release it. This is done
+once, for the first power cycle of the probe; a link retry and the
+resume from system sleep cycle the port as before.
+
+The reset is on by default only in a kernel that is always entered from
+a running system (CONFIG_ARM64_CSTAR), and the cold boot is unchanged.
+pcie_apple_h9p.ans_reset=1 forces it and =0 disables it. Print the
+state of the reset and of the port as found, and the reset when it is
+done.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ drivers/pci/controller/pcie-apple-h9p.c | 77 ++++++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pci/controller/pcie-apple-h9p.c b/drivers/pci/controller/pcie-apple-h9p.c
+index 8a39638..dd25dba 100644
+--- a/drivers/pci/controller/pcie-apple-h9p.c
++++ b/drivers/pci/controller/pcie-apple-h9p.c
+@@ -223,6 +223,11 @@
+ #define S8003_RC_LANE_CFG_X2_X1_X1_X1	1
+ #define S8003_RC_LANE_CFG_X2_X1_X2	3
+ #define S8003_RC_NVME_MODE0		0x0014
++/*
++ * The storage controller's reset, which iOS calls the NVMe reset: 0 holds the
++ * controller in reset, 1 releases it. It may only be asserted while the port
++ * is off.
++ */
+ #define S8003_RC_NVME_MODE1		0x0024
+ #define S8003_RC_STAT			0x002c
+ #define S8003_RC_STAT_COMMON_READY	BIT(0)
+@@ -268,6 +273,8 @@
+ #define S8003_ENDPOINT_OFF_MS		100
+ #define S8003_ENDPOINT_SETTLE_MS	100
+ #define S8003_PORT_OFF_HOLD_MS		100
++/* The storage controller is held in reset for this long */
++#define S8003_NVME_RESET_HOLD_US	10000
+ /* Waiting for the endpoints' power control drivers: 60 x 500 ms */
+ #define S8003_LATE_PORT_RETRY_MS	500
+ #define S8003_LATE_PORT_TRIES		60
+@@ -725,6 +732,8 @@ struct apple_h9p_pcie {
+ 	u32 inherited_perst_pending;
+ 	u32 lane_cfg;
+ 	bool pwrctrl_powered;
++	/* S8003: reset the storage controller in its port's next power cycle */
++	bool nvme_reset_pending;
+ 	/* S8003: ports waiting for their endpoint's power control */
+ 	u32 late_ports;
+ 	unsigned int late_tries;
+@@ -2917,6 +2926,55 @@ static int apple_s8003_port_stop(struct apple_h9p_pcie *pcie,
+ 			      0, 0, S8003_READY_TIMEOUT_US);
+ }
+ 
++/*
++ * ans_reset: reset the S8003 storage controller when its port is first
++ * brought up at probe.
++ *  -1  only in a kernel that is entered from a running operating system
++ *      (CONFIG_ARM64_CSTAR): the controller's firmware then still holds that
++ *      system's session, and its next enable ends in a fatal status.
++ *   0  never: the port power cycle alone, as on a cold boot.
++ *   1  always.
++ */
++static int h9p_ans_reset = -1;
++module_param_named(ans_reset, h9p_ans_reset, int, 0444);
++MODULE_PARM_DESC(ans_reset,
++		 "S8003: reset the storage controller at probe (-1 = only when entered from a running OS, 0 = never, 1 = always)");
++
++static bool apple_s8003_want_nvme_reset(void)
++{
++	if (h9p_ans_reset < 0)
++		return IS_ENABLED(CONFIG_ARM64_CSTAR);
++
++	return h9p_ans_reset;
++}
++
++/*
++ * Reset the storage controller itself, as iOS does when it restarts the
++ * controller in place (AppleNVMeUpdateUC::FirmwareActivate: shut down, port
++ * off, NVMe reset asserted, NVMe reset released, port on, initialize). The
++ * port's power cycle and PERST# reset the link and the endpoint's
++ * configuration space, but the controller's firmware keeps running across
++ * them, with what the previous operating system's session left in it.
++ *
++ * The port must be off: iOS refuses to assert this reset under an enabled
++ * port. apple_s8003_set_nvme_mode() releases it again.
++ */
++static void apple_s8003_reset_nvme(struct apple_h9p_pcie *pcie,
++				   unsigned int port)
++{
++	void __iomem *rc = pcie->base_rc;
++	u32 was = readl(rc + S8003_RC_NVME_MODE1);
++
++	h9p_writel_flush(0, rc + S8003_RC_NVME_MODE1);
++	usleep_range(S8003_NVME_RESET_HOLD_US, S8003_NVME_RESET_HOLD_US + 1000);
++	dev_info(pcie->dev,
++		 "port %u: storage controller reset (NVMe reset %#x -> %#x, port ctl %#x pwr %#x refclk %#x)\n",
++		 port, was, readl(rc + S8003_RC_NVME_MODE1),
++		 readl(rc + S8003_RC_PORT_CTL(port)),
++		 readl(rc + S8003_RC_PORT_PWR(port)),
++		 readl(rc + S8003_RC_PORT_REFCLK(port)));
++}
++
+ /*
+  * The storage port: a full off/on cycle from whatever iBoot left behind (it
+  * read the kernel over this link), with the root complex in NVMe mode before
+@@ -2942,8 +3000,14 @@ static int apple_s8003_power_cycle_port(struct apple_h9p_pcie *pcie,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (pcie->hw->nvme_mode_ports & BIT(port))
++	if (pcie->hw->nvme_mode_ports & BIT(port)) {
++		/* Once: a link retry cycles the port as it always did */
++		if (pcie->nvme_reset_pending) {
++			pcie->nvme_reset_pending = false;
++			apple_s8003_reset_nvme(pcie, port);
++		}
+ 		apple_s8003_set_nvme_mode(pcie);
++	}
+ 
+ 	ret = apple_s8003_port_power_on(pcie, port);
+ 	if (ret)
+@@ -3293,7 +3357,18 @@ static int apple_s8003_setup_ports(struct apple_h9p_pcie *pcie)
+ 	int ret;
+ 
+ 	for_each_set_bit(port, &ports, H9P_NUM_PORTS) {
++		void __iomem *rc = pcie->base_rc;
++
++		pcie->nvme_reset_pending = apple_s8003_want_nvme_reset();
++		dev_info(pcie->dev,
++			 "port %u as found: NVMe reset %#x, port ctl %#x pwr %#x refclk %#x; storage controller reset %s\n",
++			 port, readl(rc + S8003_RC_NVME_MODE1),
++			 readl(rc + S8003_RC_PORT_CTL(port)),
++			 readl(rc + S8003_RC_PORT_PWR(port)),
++			 readl(rc + S8003_RC_PORT_REFCLK(port)),
++			 pcie->nvme_reset_pending ? "on" : "off");
+ 		ret = apple_s8003_setup_storage_port(pcie, port);
++		pcie->nvme_reset_pending = false;
+ 		if (ret) {
+ 			dev_warn(pcie->dev, "disabling port %u: %d\n", port, ret);
+ 			pcie->enabled_ports &= ~BIT(port);

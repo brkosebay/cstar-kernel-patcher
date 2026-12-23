@@ -1,0 +1,81 @@
+From 77bf7f4751bdda8f7af27de481fb2c298e42ecb6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Mon, 23 Nov 2026 12:47:16 +0100
+Subject: [PATCH 26/30] warm: keep the SPI0 power state on from the AOP handoff
+ into Linux
+
+Linux reads the AOP's SPI0 block again before it starts the firmware.  With
+the power state put back to off (and switched off by Linux as unused) that
+check saw the fault words set.  Leave a state the handoff switched on as it
+is after a certified teardown, and mark it always-on in the DT on J71t.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c    | 13 +++++++++++++
+ src/warm_aop.c | 16 +++++++++++++---
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 60d3c0b..b54e1bb 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -277,6 +277,19 @@ static int dt_set_chosen(void)
+         fdt_setprop_u32(dt, node, "apple,aop-handoff-selected", 0) ||
+         fdt_setprop_u32(dt, node, "apple,aop-handoff-stable", 0))
+         bail("FDT: couldn't reserve AOP handoff certificate properties\n");
++
++    /* J71t: iOS halts with the SPI0 power state off.  The AOP handoff switches
++     * it on and Linux checks the AOP's SPI0 block again before it starts the
++     * firmware, so Linux must not switch it off as unused in between. */
++    if (chip_id == S8003 && board_id == 0x10) {
++        int spi0 = fdt_path_offset(dt, "/soc/power-management@20e000000/power-controller@801b8");
++        if (spi0 < 0 || fdt_setprop(dt, spi0, "apple,always-on", NULL, 0))
++            printf("FDT: couldn't mark the SPI0 power state always-on (%d)\n", spi0);
++        /* The edit above moves later nodes. */
++        node = fdt_path_offset(dt, "/chosen");
++        if (node < 0)
++            bail("FDT: /chosen node not found in devtree\n");
++    }
+ #endif
+ 
+     for (int i = 0; i < MAX_CHOSEN_PARAMS; i++) {
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+index b5083e2..4a649d4 100644
+--- a/src/warm_aop.c
++++ b/src/warm_aop.c
+@@ -342,10 +342,20 @@ static int aop_domains_hold(u32 saved[ARRAY_SIZE(aop_domains)])
+     return 0;
+ }
+ 
+-static void aop_domains_release(const u32 saved[ARRAY_SIZE(aop_domains)])
++/*
++ * After a certified teardown a domain that had to be switched on stays on:
++ * Linux reads the SPI0 block again before it starts the firmware, and the DT
++ * marks that power state always-on for an iOS-entered boot (kboot.c).
++ */
++static void aop_domains_release(const u32 saved[ARRAY_SIZE(aop_domains)], bool keep_forced)
+ {
+-    for (size_t i = ARRAY_SIZE(aop_domains); i-- > 0;)
++    for (size_t i = ARRAY_SIZE(aop_domains); i-- > 0;) {
++        if (keep_forced && (aop_domains_forced & BIT(i))) {
++            printf("warm AOP: PMGR device %u left on for Linux\n", aop_domains[i]);
++            continue;
++        }
+         aop_domain_release(i, saved[i]);
++    }
+ }
+ 
+ int warm_aop_normalize(void)
+@@ -434,7 +444,7 @@ int warm_aop_normalize(void)
+     ret = 1;
+ 
+ out:
+-    aop_domains_release(saved);
++    aop_domains_release(saved, ret == 1);
+     return ret;
+ }
+ 
+-- 
+2.49.0
+

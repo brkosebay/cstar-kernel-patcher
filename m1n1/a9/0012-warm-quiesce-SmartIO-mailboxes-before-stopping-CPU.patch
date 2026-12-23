@@ -1,0 +1,89 @@
+From 8041553fbe59c8240e9ec1b9b4c0b1d4a09c1cd1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 18:43:47 +0100
+Subject: [PATCH 12/30] warm: quiesce SmartIO mailboxes before stopping CPU
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_quiesce.c | 53 ++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index f4f68a1..ced323a 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -122,6 +122,10 @@ static int gpio_irqs_off(void)
+ #define SIO_REMAP_ENABLE 0x38
+ #define SIO_CPU_CONTROL  0x44
+ #define SIO_CPU_RUN      BIT(4)
++#define SIO_QUEUE_MASK_A 0xc00
++#define SIO_QUEUE_MASK_B 0x4000
++#define SIO_OUTBOX_CTRL  0x4020
++#define SIO_OUTBOX_EN    BIT(0)
+ #define SIO_MAX_GATES    4
+ 
+ #ifndef WARM_NO_SIO_STOP
+@@ -180,17 +184,52 @@ static int sio_cpu_stop(void)
+         if (!(control & SIO_CPU_RUN)) {
+             printf("warm quiesce: %s: CPU control %#x, not running\n", path, control);
+         } else {
++            /*
++             * Follow AppleA7IOP::stop before withdrawing the firmware
++             * mapping.  The old path disabled the remap immediately after
++             * clearing RUN, while the IOP could still be retiring work.
++             * There is no reliable V1/V2 halted predicate, so use the same
++             * bounded stop admission used by the A9 cold-loader analysis:
++             * isolate both mailbox views, clear RUN, and allow 10 ms for the
++             * coprocessor to stop before the remap is changed.
++             */
++            printf("warm quiesce: %s: reading outbox control at %#lx\n", path,
++                   base + SIO_OUTBOX_CTRL);
++            u32 outbox = read32(base + SIO_OUTBOX_CTRL);
++            printf("warm quiesce: %s: outbox control %#x; disabling it\n", path, outbox);
++            write32(base + SIO_OUTBOX_CTRL, outbox & ~SIO_OUTBOX_EN);
++            u32 outbox_off = read32(base + SIO_OUTBOX_CTRL);
++            printf("warm quiesce: %s: outbox control %#x -> %#x\n", path, outbox,
++                   outbox_off);
++
++            printf("warm quiesce: %s: masking mailbox views at %#lx and %#lx\n", path,
++                   base + SIO_QUEUE_MASK_A, base + SIO_QUEUE_MASK_B);
++            write32(base + SIO_QUEUE_MASK_A, 0x1111);
++            write32(base + SIO_QUEUE_MASK_B, 0x1111);
++
+             printf("warm quiesce: %s: CPU control %#x, running; clearing the run bit\n", path,
+                    control);
+             write32(base + SIO_CPU_CONTROL, control & ~SIO_CPU_RUN);
++            printf("warm quiesce: %s: waiting 10 ms for SmartIO to stop\n", path);
++            mdelay(10);
++
+             u32 now = read32(base + SIO_CPU_CONTROL);
+-            printf("warm quiesce: %s: CPU control %#x -> %#x; firmware window off\n", path,
+-                   control, now);
+-            u32 remap = read32(base + SIO_REMAP_ENABLE);
+-            write32(base + SIO_REMAP_ENABLE, 0);
+-            printf("warm quiesce: %s: firmware window enable %#x -> %#x\n", path, remap,
+-                   read32(base + SIO_REMAP_ENABLE));
+-            ret = (now & SIO_CPU_RUN) ? -1 : 1;
++            u32 outbox_now = read32(base + SIO_OUTBOX_CTRL);
++            printf("warm quiesce: %s: CPU control %#x -> %#x, outbox %#x\n", path, control,
++                   now, outbox_now);
++            if ((now & SIO_CPU_RUN) || (outbox_now & SIO_OUTBOX_EN)) {
++                printf("warm quiesce: %s: stop did not stick; firmware window left intact\n",
++                       path);
++                ret = -1;
++            } else {
++                printf("warm quiesce: %s: reading firmware window enable at %#lx\n", path,
++                       base + SIO_REMAP_ENABLE);
++                u32 remap = read32(base + SIO_REMAP_ENABLE);
++                write32(base + SIO_REMAP_ENABLE, 0);
++                printf("warm quiesce: %s: firmware window enable %#x -> %#x\n", path, remap,
++                       read32(base + SIO_REMAP_ENABLE));
++                ret = 1;
++            }
+         }
+     }
+ 
+-- 
+2.49.0
+

@@ -1,0 +1,26 @@
+From d893b67f23695aaa400017c9c0dc5df34e553097 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Mon, 23 Nov 2026 15:17:59 +0100
+Subject: [PATCH 30/30] kboot: use the existing _base declaration
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 9a37fb1..5b6888d 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -3509,7 +3509,6 @@ int kboot_boot(void *kernel)
+     {
+         /* The heap never frees, so its current top is the peak. Body plus heap is the span a
+          * loader must reserve. */
+-        extern u8 _base[];
+         u64 top = (u64)heapblock_alloc(0);
+         printf("Heap peak: %ld KiB above top_of_kernel_data %#lx; body span %ld KiB from %p\n",
+                (top - cur_boot_args.top_of_kernel_data) >> 10, cur_boot_args.top_of_kernel_data,
+-- 
+2.49.0
+

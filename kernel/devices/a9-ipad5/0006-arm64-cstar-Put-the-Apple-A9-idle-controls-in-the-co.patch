@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 21:21:58 +0100
+Subject: [PATCH] arm64: cstar: Put the Apple A9 idle controls in the cold-boot
+ state
+
+On a cold boot m1n1 programs each Twister core before Linux runs: ACC
+deep sleep off, and CYC_OVRD set so that a core in WFI stays powered and
+is woken by IRQ and FIQ. A C* kernel is entered from the previous OS and
+inherits whatever that OS left in ACC_CFG and CYC_OVRD when it stopped.
+With deep sleep still enabled the first real idle can power the core
+down, and a core that loses its state restarts in the resident monitor,
+which returns to the previous OS's entry point and not to Linux.
+
+Program the cold-boot values on the boot CPU at the start of setup_arch()
+and on each secondary at the start of secondary_start_kernel(), before
+either can idle, and print the inherited and the programmed values once.
+The registers are implementation defined, so the code runs only on the
+two Twister part numbers (S8000 and S8003).
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/include/asm/cstar.h |  1 +
+ arch/arm64/kernel/setup.c      |  3 ++
+ arch/arm64/kernel/smp.c        |  1 +
+ arch/arm64/mm/cstar.c          | 57 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 62 insertions(+)
+
+diff --git a/arch/arm64/include/asm/cstar.h b/arch/arm64/include/asm/cstar.h
+index 356324d..a9c87f9 100644
+--- a/arch/arm64/include/asm/cstar.h
++++ b/arch/arm64/include/asm/cstar.h
+@@ -20,5 +20,6 @@ void __init cstar_reserve_keep(void);
+ struct pt_regs;
+ void cstar_fp_trap(struct pt_regs *regs);
+ void cstar_secondary_check(void);
++void cstar_cpu_idle_normalize(unsigned int cpu);
+ 
+ #endif
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index 8904eb8..eace10a 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -284,6 +284,9 @@ u64 cpu_logical_map(unsigned int cpu)
+ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ {
+ 	setup_initial_init_mm(_text, _etext, _edata, _end);
++#ifdef CONFIG_ARM64_CSTAR
++	cstar_cpu_idle_normalize(0);
++#endif
+ 
+ 	*cmdline_p = boot_command_line;
+ 
+diff --git a/arch/arm64/kernel/smp.c b/arch/arm64/kernel/smp.c
+index bdba573..88e281c 100644
+--- a/arch/arm64/kernel/smp.c
++++ b/arch/arm64/kernel/smp.c
+@@ -203,6 +203,7 @@ asmlinkage notrace void secondary_start_kernel(void)
+ 	unsigned int cpu = smp_processor_id();
+ 
+ #ifdef CONFIG_ARM64_CSTAR
++	cstar_cpu_idle_normalize(cpu);
+ 	cstar_secondary_check();
+ #endif
+ 	/*
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index 0e6dd9c..f74a381 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -15,6 +15,7 @@
+ #include <linux/sched/clock.h>
+ #include <linux/seq_file.h>
+ #include <linux/sizes.h>
++#include <asm/cputype.h>
+ #include <asm/cstar.h>
+ #include <asm/early_ioremap.h>
+ #include <asm/memory.h>
+@@ -332,3 +333,59 @@ void cstar_secondary_check(void)
+ 	pr_warn("CSTAR cpu%d registers match the inherited values\n",
+ 		raw_smp_processor_id());
+ }
++
++/*
++ * Apple A9 (Twister) idle state.  A cold boot reaches Linux through m1n1's
++ * init_cpu(), which disables ACC deep sleep and puts CYC_OVRD in "WFI stays
++ * up, IRQ/FIQ wake unmasked".  A C* entry skips that, so Linux would inherit
++ * whatever the previous OS left and the first real idle could power the core
++ * down; a core that loses its state restarts in the monitor, not in Linux.
++ * Program the cold-boot values on every CPU and report what was inherited.
++ */
++#define A9_SYS_ACC_CFG		sys_reg(3, 5, 15, 4, 0)
++#define A9_SYS_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
++#define A9_ACC_CFG_BP_SLEEP	(3UL << 2)
++#define A9_ACC_CFG_DEEP_SLEEP	BIT(24)
++#define A9_CYC_OVRD_CLEAR	((3UL << 20) | (3UL << 22) | (3UL << 24) | BIT(0))
++#define A9_CYC_OVRD_WFI_UP	(2UL << 24)
++
++static u64 cstar_idle_inherited[2][2];
++static u64 cstar_idle_programmed[2][2];
++
++void notrace cstar_cpu_idle_normalize(unsigned int cpu)
++{
++	u32 midr = read_cpuid_id();
++	u32 part = MIDR_PARTNUM(midr);
++	u64 acc, cyc;
++
++	if (MIDR_IMPLEMENTOR(midr) != ARM_CPU_IMP_APPLE || (part != 4 && part != 5))
++		return;
++
++	acc = read_sysreg_s(A9_SYS_ACC_CFG);
++	cyc = read_sysreg_s(A9_SYS_CYC_OVRD);
++	if (cpu < 2) {
++		cstar_idle_inherited[cpu][0] = acc;
++		cstar_idle_inherited[cpu][1] = cyc;
++	}
++	acc = (acc & ~A9_ACC_CFG_DEEP_SLEEP) | A9_ACC_CFG_BP_SLEEP;
++	cyc = (cyc & ~A9_CYC_OVRD_CLEAR) | A9_CYC_OVRD_WFI_UP;
++	write_sysreg_s(acc, A9_SYS_ACC_CFG);
++	write_sysreg_s(cyc, A9_SYS_CYC_OVRD);
++	isb();
++	if (cpu < 2) {
++		cstar_idle_programmed[cpu][0] = read_sysreg_s(A9_SYS_ACC_CFG);
++		cstar_idle_programmed[cpu][1] = read_sysreg_s(A9_SYS_CYC_OVRD);
++	}
++}
++
++static int __init cstar_cpu_idle_report(void)
++{
++	unsigned int cpu;
++
++	for (cpu = 0; cpu < 2; cpu++)
++		pr_info("CSTAR cpu%u idle: ACC_CFG %llx->%llx CYC_OVRD %llx->%llx\n", cpu,
++			cstar_idle_inherited[cpu][0], cstar_idle_programmed[cpu][0],
++			cstar_idle_inherited[cpu][1], cstar_idle_programmed[cpu][1]);
++	return 0;
++}
++late_initcall(cstar_cpu_idle_report);

@@ -1,0 +1,126 @@
+From 229b331e0effd891e136b380e881c970ed02aa30 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Tue, 24 Nov 2026 16:10:27 +0100
+Subject: [PATCH 34/41] warm: n102: keep the watchdog armed until a proxy host
+ connects
+
+A body that stalls after USB came up sat there until someone restarted the
+iPod by hand (flight of 2026-11-24: the device enumerated on the host, then
+stopped answering). Arm the watchdog with a 30 s deadline, kick it in the
+proxy poll loop and disable it when a host has connected. A stalled or
+unreached body is reset and iOS comes back by itself.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/main.c | 14 ++++++++++++++
+ src/wdt.c  | 36 ++++++++++++++++++++++++++++++++++++
+ src/wdt.h  |  4 ++++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/src/main.c b/src/main.c
+index 1578b1d..763cf45 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -840,7 +840,15 @@ void m1n1_main(void)
+      * proxy session, or the disk start and the boot from it.  Same call, in
+      * the same MMU-on state, as the one a proxy host issues in its first
+      * session; a host that still issues it writes the same value again. */
++#ifdef WARM_PLATFORM_N102
++    /* n102 flights are flown with nobody at the device: a body that hangs here must fall
++     * back to iOS by itself. Keep the watchdog, with a 30 s deadline, kick it while the
++     * proxy poll loop below runs, and disable it only when a host has connected. A body
++     * that never gets a host stops kicking after the poll limit and is reset. */
++    wdt_arm(30);
++#else
+     wdt_disable();
++#endif
+     warm_debug_stage(WARM_STAGE_WDT_DISABLED, WARM_COLOR_TEAL, 16);
+ 
+     /* The A7--A11 usb_complex_init() path already allocated and registered
+@@ -856,6 +864,9 @@ void m1n1_main(void)
+     int poll_limit = WARM_PROXY_SECONDS * 100 * 6;
+ #endif
+     for (int i = 0; i < poll_limit; i++) {
++#ifdef WARM_PLATFORM_N102
++        wdt_kick();
++#endif
+         for (int j = 0; j < USB_IODEV_COUNT; j++) {
+             iodev_id_t iodev = IODEV_USB0 + j;
+             if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
+@@ -869,6 +880,9 @@ void m1n1_main(void)
+             }
+             if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
+                 warm_debug_stage(WARM_STAGE_PROXY_CONNECTED, WARM_COLOR_GREEN, 64);
++#ifdef WARM_PLATFORM_N102
++                wdt_disable();
++#endif
+                 while (1) {
+                     warm_debug_stage(WARM_STAGE_UARTPROXY, WARM_COLOR_CYAN, 16);
+                     warm_proxy_run_or_chainload();
+diff --git a/src/wdt.c b/src/wdt.c
+index b69d76d..54ca6b1 100644
+--- a/src/wdt.c
++++ b/src/wdt.c
+@@ -48,6 +48,42 @@ void wdt_disable(void)
+     }
+ }
+ 
++static int wdt_find(void)
++{
++    int path[8];
++
++    if (wdt_base)
++        return 0;
++    if (adt_path_offset_trace(adt, "/arm-io/wdt", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &wdt_base, NULL)) {
++        wdt_base = 0;
++        return -1;
++    }
++    return 0;
++}
++
++/* Keep the primary watchdog running with a deadline of our own (24 MHz counter), for a
++ * start that must return to the previous OS by itself if it hangs: wdt_kick() restarts
++ * the count, and whoever stops kicking is reset after `seconds`. */
++void wdt_arm(u32 seconds)
++{
++    if (wdt_find() < 0) {
++        printf("WDT node not found; watchdog left as inherited\n");
++        return;
++    }
++    write32(wdt_base + WDT_CTL, 0);
++    write32(wdt_base + WDT_ALARM, 24000000u * seconds);
++    write32(wdt_base + WDT_COUNT, 0);
++    write32(wdt_base + WDT_CTL, 4);
++    printf("Primary WDT armed: %u s\n", seconds);
++}
++
++void wdt_kick(void)
++{
++    if (wdt_base)
++        write32(wdt_base + WDT_COUNT, 0);
++}
++
+ void wdt_reboot(void)
+ {
+     if (!wdt_base)
+diff --git a/src/wdt.h b/src/wdt.h
+index 6a48601..5dfa113 100644
+--- a/src/wdt.h
++++ b/src/wdt.h
+@@ -3,7 +3,11 @@
+ #ifndef __WDT_H__
+ #define __WDT_H__
+ 
++#include "types.h"
++
+ void wdt_disable(void);
++void wdt_arm(u32 seconds);
++void wdt_kick(void);
+ void wdt_reboot(void);
+ 
+ #endif
+-- 
+2.49.0
+

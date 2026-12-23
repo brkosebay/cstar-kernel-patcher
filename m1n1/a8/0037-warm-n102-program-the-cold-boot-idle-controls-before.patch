@@ -1,0 +1,44 @@
+From 41aa3c80e3202c6886d53d65335ff188d44e0659 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Wed, 25 Nov 2026 10:24:35 +0100
+Subject: [PATCH 37/41] warm: n102: program the cold-boot idle controls before
+ the hand-off
+
+Linux under C* stopped at its first idle (first I2C wait): the warm entry
+skips init_cpu() and the kernel's own fix covers the A9 only.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/kboot.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 354c627..fa98227 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -3480,6 +3480,21 @@ int kboot_boot(void *kernel)
+      * time.  USB is the live proxy link until the hand-off.  What iOS left
+      * differently from iBoot, and can be put back from here, is put back. */
+     printf("WARM: preserve hardware state; skip cold kboot init\n");
++#ifdef WARM_PLATFORM_N102
++    /* The cold path's init_cpu() leaves "no deep sleep, WFI stays up, IRQ/FIQ wake
++     * unmasked"; the warm entry skips init_cpu() and Linux would idle with what iOS
++     * left: its first WFI never returns (flight 2026-11-25, stop at the first I2C
++     * wait).  The C* kernel programs this itself on the A9 only. */
++    u64 acc_was = mrs(SYS_IMP_APL_ACC_CFG), cyc_was = mrs(SYS_IMP_APL_CYC_OVRD);
++    reg_mask(SYS_IMP_APL_ACC_CFG, ACC_CFG_DEEP_SLEEP | ACC_CFG_BP_SLEEP_MASK, ACC_CFG_BP_SLEEP(3));
++    reg_mask(SYS_IMP_APL_CYC_OVRD,
++             CYC_OVRD_FIQ_MODE_MASK | CYC_OVRD_IRQ_MODE_MASK | CYC_OVRD_WFI_MODE_MASK |
++                 CYC_OVRD_DISABLE_WFI_RET,
++             CYC_OVRD_FIQ_MODE(0) | CYC_OVRD_IRQ_MODE(0) | CYC_OVRD_WFI_MODE(2));
++    sysop("isb");
++    printf("WARM: idle controls ACC_CFG %lx->%lx CYC_OVRD %lx->%lx\n", acc_was,
++           mrs(SYS_IMP_APL_ACC_CFG), cyc_was, mrs(SYS_IMP_APL_CYC_OVRD));
++#endif
+     warm_quiesce();
+ 
+     u32 aop_selected, aop_stable;
+-- 
+2.49.0
+

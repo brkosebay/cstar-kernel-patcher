@@ -1,0 +1,7 @@
+0002-arm64-Add-ARM64_CSTAR-to-run-inside-an-inherited-TTB.patch
+0003-arm64-cstar-Enable-EL0-FP-through-the-monitor-s-CPAC.patch
+0004-arm64-cstar-Check-the-inherited-registers-on-seconda.patch
+0005-arm64-cstar-Allow-suspend-to-idle-without-CPU-hotplu.patch
+0007-arm64-cstar-Measure-monitor-synchronization-time.patch
+0008-arm64-cstar-Run-in-a-4K-XNU-root-A8-38-bit-256-slots.patch
+0010-arm64-cstar-Send-SIGILL-for-a-stuck-FP-handshake-onl.patch

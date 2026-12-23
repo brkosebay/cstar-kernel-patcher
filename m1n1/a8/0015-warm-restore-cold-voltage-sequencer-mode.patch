@@ -1,0 +1,60 @@
+From c529619551d17183c62a3858c22aa494ab702690 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sat, 21 Nov 2026 20:33:19 +0100
+Subject: [PATCH 15/41] warm: restore cold voltage sequencer mode
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_quiesce.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index ba27d7a..9304ffb 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -414,11 +414,11 @@ static int pmgr_save_latch_restore(void)
+  * acknowledged, the GPU rail slots stay 0, and the first access to the GPU
+  * core stops the whole SoC (flight O2f, 2026-11-20).
+  *
+- * The step clears the hold bits and nothing else, as iOS does when it
+- * selects the automatic mode (setVoltageControlMode(1)); bit 16 stays.  In
+- * O2f this write, made under the running kernel, left the CPU and SoC slots
+- * unchanged, the GPU slots took their codes on the next state request and
+- * the GPU driver loaded.
++ * The step selects the cold bootloader's automatic mode by writing 1 to the
++ * whole control word.  Bit 0 is the sequencer-init command and clears itself.
++ * This also clears the iOS-retained bit 16.  Keeping bit 16 produced correct
++ * GPU rail codes but left the A9 core on its measured 24 MHz reference clock
++ * at both performance states 1 and 4.
+  *
+  * Releasing the hold lets the hardware drive the rails from the slots, so
+  * the CPU and SoC slots must hold a code first.  If one of them reads 0 the
+@@ -460,7 +460,7 @@ static int seq_hold_release(void)
+     u32 old = read32(reg);
+     printf("warm quiesce: sequencer control %#lx is %#010x, hold bits %#x\n", reg, old,
+            old & seq->hold);
+-    if (!(old & seq->hold))
++    if (!(old & (seq->hold | BIT(16))))
+         return 0;
+ 
+     bool empty = false;
+@@ -476,13 +476,13 @@ static int seq_hold_release(void)
+         return -1;
+     }
+ 
+-    write32(reg, old & ~seq->hold);
++    write32(reg, 1);
+     u32 now = read32(reg);
+     printf("warm quiesce: sequencer control %#010x -> %#010x\n", old, now);
+     for (size_t i = 0; i < SEQ_MAX_SLOTS; i++)
+         printf("warm quiesce: sequencer slot %#lx is now %#x\n", base + seq->slots[i],
+                read32(base + seq->slots[i]));
+-    return (now & seq->hold) ? -1 : 1;
++    return (now & (seq->hold | BIT(16))) ? -1 : 1;
+ }
+ 
+ /*
+-- 
+2.49.0
+

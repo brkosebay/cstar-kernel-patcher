@@ -1,0 +1,78 @@
+From 90d7a1e5736aa9f4bfcc47df0c41425cf75a57d0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Sun, 22 Nov 2026 11:52:23 +0100
+Subject: [PATCH 19/30] warm: publish ADBE DART tables before rollback
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/fb.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/fb.c b/src/fb.c
+index c318194..9fdf421 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -545,6 +545,7 @@ void fb_set_active(bool active)
+ #define WARM_ADP_PARMST_BUSY 0x00000020
+ #define WARM_ADP_FIFO_BUSY   0x00001fff
+ #define WARM_ADP_PKT_ARMED   0xc0000000
++#define WARM_ADP_FRAME_MS    17
+ 
+ #define WARM_DART_COMMAND          0x00
+ #define WARM_DART_COMMAND_INVALIDATE BIT(1)
+@@ -742,6 +743,10 @@ static bool warm_fb_adopt_scanout(void)
+         }
+ 
+         size_t shadow_size = (cloned + 1) * SZ_4K;
++        /* The display walker is not coherent with m1n1's WB mapping.  CPU
++         * verification alone only proves the dirty cache copy, so publish
++         * every new root/leaf before installing its TTBR. */
++        dc_cvac_range(shadow_root, shadow_size);
+         sysop("dsb sy");
+         u32 new_ttbr = (old_ttbr & ~WARM_DART_TTBR_ADDR) |
+                        ((shadow_root_pa >> 12) & WARM_DART_TTBR_ADDR);
+@@ -837,6 +842,7 @@ static bool warm_fb_adopt_scanout(void)
+         }
+ 
+         size_t identity_size = (identity_tables + 1) * SZ_4K;
++        dc_cvac_range(identity_root, identity_size);
+         u32 identity_ttbr_reg = WARM_DART_TTBR(stream, identity_root_index);
+         u32 old_identity_ttbr = read32(dart + identity_ttbr_reg);
+         u32 identity_ttbr = (old_ttbr & ~WARM_DART_TTBR_ADDR) |
+@@ -967,6 +973,11 @@ bool fb_warm_prepare_linux_scanout(void)
+         return false;
+     }
+ 
++    /* Match adbe_dart_exit(): once the identity plane has landed, let the
++     * frame in flight and one complete successor finish before changing the
++     * address interpretation underneath the display engine. */
++    mdelay(2 * WARM_ADP_FRAME_MS);
++
+     /* The identity alias is live now.  Match the proven Linux rollback:
+      * primary DART first, SMMU second, with posted-write readbacks. */
+     write32(warm_fb_darts[0] + WARM_DART_TCR, d & ~WARM_DART_TCR_MASK);
+@@ -994,6 +1005,20 @@ bool fb_warm_prepare_linux_scanout(void)
+         return false;
+     }
+ 
++    /* Linux's live IRQ handler acknowledges status while the warm-reboot
++     * rollback runs.  m1n1 has no display IRQ handler here, so reproduce
++     * that final W1C acknowledgement and require the errors to stay gone. */
++    u32 errors = read32(warm_fb_adp + WARM_ADP_STATUS) & WARM_ADP_STATUS_ERR;
++    if (errors)
++        write32(warm_fb_adp + WARM_ADP_STATUS, errors);
++    sysop("dsb sy");
++    mdelay(2 * WARM_ADP_FRAME_MS);
++    if (read32(warm_fb_adp + WARM_ADP_STATUS) & WARM_ADP_STATUS_ERR) {
++        printf("WARM fb handoff: pipe errors reasserted after bypass %#x\n",
++               read32(warm_fb_adp + WARM_ADP_STATUS) & WARM_ADP_STATUS_ERR);
++        return false;
++    }
++
+     write32(warm_fb_adp + WARM_ADP_INTEN, WARM_ADP_COLD_INTEN);
+     if (read32(warm_fb_adp + WARM_ADP_INTEN) != WARM_ADP_COLD_INTEN) {
+         printf("WARM fb handoff: interrupt mask did not reach the cold value\n");
+-- 
+2.49.0
+

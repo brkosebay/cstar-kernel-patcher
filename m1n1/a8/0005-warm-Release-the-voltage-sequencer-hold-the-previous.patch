@@ -1,0 +1,135 @@
+From 75cdab716ff9e41fed1734345dcc4c859a65f499 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <berkaykosebay@gmail.com>
+Date: Fri, 20 Nov 2026 13:18:29 +0100
+Subject: [PATCH 05/41] warm: Release the voltage sequencer hold the previous
+ OS left set
+
+The PMGR voltage sequencer control word has one hold bit per rail slot
+(bits 12:8 on the A9). With a hold bit set the hardware does not apply
+the rail codes of a requested state. A cold boot clears them:
+cpufreq_init() writes the word as 1. A warm entry skips cpufreq_init()
+and finds 0x00011f00. The kernel's GPU power-state request is then
+acknowledged, the GPU rail slots stay 0 and the first access to the GPU
+core stops the whole SoC (flight O2f).
+
+Add a quiesce step that clears the hold bits and nothing else, as iOS
+does when it selects the automatic mode; bit 16 stays. The word, the
+hold mask and the rail slots come from a table keyed by chip ID
+(S8000, S8003). The CPU and SoC slots must hold a code before the hold
+is released; if one reads 0 the hold stays and the step fails.
+
+The step lives in warm_quiesce.c, which only a WARM_ENTRY build
+contains. The cold path is unchanged; cpufreq_init() is still not
+called on a warm entry.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <berkaykosebay@gmail.com>
+---
+ src/warm_quiesce.c | 84 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 91a5f65..3f92caa 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -160,6 +160,89 @@ static int sio_cpu_stop(void)
+ }
+ #endif
+ 
++/*
++ * PMGR voltage sequencer hold.
++ *
++ * The sequencer control word has one hold bit per rail slot.  With a hold
++ * bit set the hardware does not apply the rail codes of a requested state.
++ * A cold boot clears them: cpufreq_init() writes the word as 1, and the
++ * kernel then finds the sequencer in automatic mode.  A warm entry skips
++ * cpufreq_init() and finds 0x00011f00, all five hold bits set (iPad 5,
++ * entered from iOS 16.7.10).  The kernel's GPU power-state request is then
++ * acknowledged, the GPU rail slots stay 0, and the first access to the GPU
++ * core stops the whole SoC (flight O2f, 2026-11-20).
++ *
++ * The step clears the hold bits and nothing else, as iOS does when it
++ * selects the automatic mode (setVoltageControlMode(1)); bit 16 stays.  In
++ * O2f this write, made under the running kernel, left the CPU and SoC slots
++ * unchanged, the GPU slots took their codes on the next state request and
++ * the GPU driver loaded.
++ *
++ * Releasing the hold lets the hardware drive the rails from the slots, so
++ * the CPU and SoC slots must hold a code first.  If one of them reads 0 the
++ * hold stays and the step fails: a held rail is a dead GPU, a rail driven
++ * to code 0 is a dead CPU.
++ *
++ * Offsets are from the first register block of /arm-io/pmgr.
++ */
++#define SEQ_MAX_SLOTS 3
++
++static const struct seq_hold {
++    u32 chip_id;
++    u32 control;              /* sequencer control word */
++    u32 hold;                 /* hold bits in it */
++    u32 slots[SEQ_MAX_SLOTS]; /* rail slots that must be nonzero */
++} seq_holds[] = {
++    {S8000, 0xa0000, GENMASK(12, 8), {0xa0008, 0xa0010, 0xa0018}},
++    {S8003, 0xa0000, GENMASK(12, 8), {0xa0008, 0xa0010, 0xa0018}},
++};
++
++static int seq_hold_release(void)
++{
++    const struct seq_hold *seq = NULL;
++    for (size_t i = 0; i < ARRAY_SIZE(seq_holds); i++)
++        if (seq_holds[i].chip_id == chip_id)
++            seq = &seq_holds[i];
++    if (!seq)
++        return 0;
++
++    int adt_path[8];
++    u64 base;
++    if (adt_path_offset_trace(adt, "/arm-io/pmgr", adt_path) < 0 ||
++        adt_get_reg(adt, adt_path, "reg", 0, &base, NULL) < 0) {
++        printf("warm quiesce: sequencer: no /arm-io/pmgr register block, skipped\n");
++        return -1;
++    }
++
++    u64 reg = base + seq->control;
++    u32 old = read32(reg);
++    printf("warm quiesce: sequencer control %#lx is %#010x, hold bits %#x\n", reg, old,
++           old & seq->hold);
++    if (!(old & seq->hold))
++        return 0;
++
++    bool empty = false;
++    for (size_t i = 0; i < SEQ_MAX_SLOTS; i++) {
++        u32 code = read32(base + seq->slots[i]);
++        printf("warm quiesce: sequencer slot %#lx is %#x%s\n", base + seq->slots[i], code,
++               code ? "" : " (no code)");
++        if (!code)
++            empty = true;
++    }
++    if (empty) {
++        printf("warm quiesce: sequencer: a CPU or SoC slot has no code, hold NOT released\n");
++        return -1;
++    }
++
++    write32(reg, old & ~seq->hold);
++    u32 now = read32(reg);
++    printf("warm quiesce: sequencer control %#010x -> %#010x\n", old, now);
++    for (size_t i = 0; i < SEQ_MAX_SLOTS; i++)
++        printf("warm quiesce: sequencer slot %#lx is now %#x\n", base + seq->slots[i],
++               read32(base + seq->slots[i]));
++    return (now & seq->hold) ? -1 : 1;
++}
++
+ /*
+  * Apple A9 (S8000/S8003), entered from iOS 16.
+  *
+@@ -171,6 +254,7 @@ static const struct warm_quiesce_step steps_s8000[] = {
+ #ifndef WARM_NO_SIO_STOP
+     {"SmartIO CPU stopped", sio_cpu_stop},
+ #endif
++    {"Voltage sequencer hold released", seq_hold_release},
+ };
+ 
+ static const struct {
+-- 
+2.49.0
+

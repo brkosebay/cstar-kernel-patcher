@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:00:00 +0100
+Subject: [PATCH] arm64: cstar: Report the idle controls only for CPUs that ran
+
+With nr_cpus=1 on the iPod touch 6 the report printed "CSTAR cpu1 idle:
+not programmed (MIDR 611f0020)" for a CPU that never started, with cpu0's
+MIDR read on its behalf. Take each CPU's MIDR from cpu_data, which every
+CPU fills in itself when it starts (cpuinfo_store_cpu()), and skip CPUs
+that are not possible or never stored it. cstar_cpu_idle_normalize(),
+which runs from setup_arch() before per-CPU areas exist, is unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/mm/cstar.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index e0bc8a0..afddf93 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -18,6 +18,7 @@
+ #include <linux/sizes.h>
+ #include <linux/u64_stats_sync.h>
+ #include <clocksource/arm_arch_timer.h>
++#include <asm/cpu.h>
+ #include <asm/cputype.h>
+ #include <asm/cstar.h>
+ #include <asm/early_ioremap.h>
+@@ -560,9 +561,20 @@ static int __init cstar_cpu_idle_report(void)
+ 	unsigned int cpu;
+ 
+ 	for (cpu = 0; cpu < 2; cpu++) {
++		/*
++		 * Each CPU stores its own MIDR in cpu_data when it starts; a
++		 * CPU that never ran has nothing to report.
++		 */
++		u32 midr;
++
++		if (cpu >= nr_cpu_ids || !cpu_possible(cpu))
++			continue;
++		midr = per_cpu(cpu_data, cpu).reg_midr;
++		if (!midr)
++			continue;
+ 		if (!cstar_idle_done[cpu]) {
+ 			pr_info("CSTAR cpu%u idle: not programmed (MIDR %08x)\n", cpu,
+-				read_cpuid_id());
++				midr);
+ 			continue;
+ 		}
+ 		pr_info("CSTAR cpu%u idle: ACC_CFG %llx->%llx CYC_OVRD %llx->%llx\n", cpu,

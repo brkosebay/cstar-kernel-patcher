@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Berkay Kösebay <brkosebay@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:00:00 +0100
+Subject: [PATCH] arm64: cstar: Run in a 4K XNU root (A8, 38-bit, 256 slots)
+
+XNU 12.4 on the A8 runs with 4K pages and TCR_EL1 0x22a51a251a: T1SZ =
+T0SZ = 26, so the inherited TTBR1 root is a level-1 table of 256 slots of
+1 GiB. The resident monitor walks all of them, rejects a level-1 block
+anywhere, requires UXN on every leaf outside XNU's image and requires
+every table to lie in the boot-args memory window.
+
+  - ARM64_CSTAR is allowed with 4K pages (asm/cstar.h refuses KFENCE,
+    DEBUG_PAGEALLOC and KASAN) and adds ARM64_VA_BITS_38: VA_BITS must be
+    64 - T1SZ for pgd_index() and the early mapper's va & ~PAGE_OFFSET to
+    hit the hardware slot. Three levels, PTRS_PER_PGD 256, the 16K/39-bit
+    shape. asm/cstar.h refuses any other VA size per granule.
+  - Slots: XNU uses 0, 128 and 192..207. The linear map takes 1..2
+    (RAM up to 2 GiB; memstart_addr is one slot below RAM rounded down to
+    1 GiB, so linear VA and PA agree modulo 2 MiB), and modules, the
+    image, vmalloc, vmemmap, PCI I/O and the fixmap take 129..191:
+    MODULES_VADDR moves to 0xffffffe040000000, CSTAR_VA_END stays.
+    asm/cstar.h derives the slot ranges from the VA macros; with 16K pages
+    they are 1 and 5..6 as before (static_assert).
+  - The early mapper halts unless TCR has T1SZ = T0SZ = 26 and 4K in both
+    halves, the root is page aligned, and every slot Linux may populate
+    (65) is empty. set_swapper_pgd() writes only Linux's slots, and only
+    table descriptors.
+  - pud_sect_supported() is false under C*: no 1 GiB block in the linear
+    map, huge vmap/ioremap or PUD hugetlb.
+  - rodata defaults to noalias and rodata=on means noalias, so the linear
+    map stays in 2 MiB blocks: a page-granular one makes the monitor's walk
+    512 times longer.
+  - All memory below the window is removed from memblock as well as the
+    memory above it, and cstar_init() panics if the image (with
+    init_pg_dir and the fixmap tables) is outside the window.
+  - init_pg_dir gets one more page: the root alias at swapper_pg_dir
+    splits the 2 MiB block that holds it.
+
+With 16K pages the generated code is unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/Kconfig                      | 17 ++++++-
+ arch/arm64/include/asm/cstar.h          | 60 +++++++++++++++++++++++++
+ arch/arm64/include/asm/kernel-pgtable.h |  8 +++-
+ arch/arm64/include/asm/memory.h         | 10 +++++
+ arch/arm64/include/asm/pgtable.h        |  7 ++-
+ arch/arm64/include/asm/setup.h          |  8 +++-
+ arch/arm64/kernel/pi/map_kernel.c       | 30 +++++++++++++
+ arch/arm64/mm/cstar.c                   | 26 +++++++++++
+ arch/arm64/mm/init.c                    | 14 +++++-
+ arch/arm64/mm/mmu.c                     | 11 +++++
+ arch/arm64/mm/pageattr.c                |  4 +-
+ 11 files changed, 189 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -303,6 +303,7 @@ config ARCH_MMAP_RND_BITS_MIN
+ #  VA_BITS - PTDESC_TABLE_SHIFT
+ config ARCH_MMAP_RND_BITS_MAX
+ 	default 19 if ARM64_VA_BITS=36
++	default 23 if ARM64_VA_BITS=38
+ 	default 24 if ARM64_VA_BITS=39
+ 	default 27 if ARM64_VA_BITS=42
+ 	default 30 if ARM64_VA_BITS=47
+@@ -367,6 +368,7 @@ config PGTABLE_LEVELS
+ 	default 2 if ARM64_64K_PAGES && ARM64_VA_BITS_42
+ 	default 3 if ARM64_64K_PAGES && (ARM64_VA_BITS_48 || ARM64_VA_BITS_52)
+ 	default 3 if ARM64_4K_PAGES && ARM64_VA_BITS_39
++	default 3 if ARM64_4K_PAGES && ARM64_VA_BITS_38
+ 	default 3 if ARM64_16K_PAGES && ARM64_VA_BITS_47
+ 	default 4 if ARM64_16K_PAGES && (ARM64_VA_BITS_48 || ARM64_VA_BITS_52)
+ 	default 4 if !ARM64_64K_PAGES && ARM64_VA_BITS_48
+@@ -1525,10 +1527,18 @@ endchoice
+ 
+ config ARM64_CSTAR
+ 	bool "Linux in the preserved XNU TTBR1 root"
+-	depends on ARM64_16K_PAGES
++	depends on ARM64_16K_PAGES || ARM64_4K_PAGES
+ 	help
+ 	  Use the warm-entry XNU translation regime and reserve its root slots.
+ 
++	  With 16K pages (A9 and later) the inherited regime is 39-bit, three
++	  levels, eight root slots. With 4K pages (A7, A8) it is 38-bit,
++	  three levels, 256 root slots of 1 GiB (ARM64_VA_BITS_38). The
++	  resident monitor walks every slot and rejects level-1 blocks, so a
++	  4K kernel maps no 1 GiB block, keeps its linear map in 2 MiB blocks
++	  (no KFENCE, no DEBUG_PAGEALLOC, rodata=noalias) and takes its page
++	  tables only from the boot-args memory window.
++
+ 	  A core that loses its state restarts in the previous system's
+ 	  monitor, so such a kernel has no CPU hotplug and no CPU context
+ 	  save and restore (CPU_PM). The only system sleep is suspend-to-idle,
+@@ -1546,6 +1556,10 @@ config ARM64_VA_BITS_36
+ 	bool "36-bit" if EXPERT
+ 	depends on PAGE_SIZE_16KB
+ 
++config ARM64_VA_BITS_38
++	bool "38-bit (C*: the inherited T1SZ 26 of a 4K XNU)"
++	depends on PAGE_SIZE_4KB && ARM64_CSTAR
++
+ config ARM64_VA_BITS_39
+ 	bool "39-bit"
+ 	depends on PAGE_SIZE_4KB || (PAGE_SIZE_16KB && ARM64_CSTAR)
+@@ -1594,6 +1608,7 @@ config ARM64_FORCE_52BIT
+ config ARM64_VA_BITS
+ 	int
+ 	default 36 if ARM64_VA_BITS_36
++	default 38 if ARM64_VA_BITS_38
+ 	default 39 if ARM64_VA_BITS_39
+ 	default 42 if ARM64_VA_BITS_42
+ 	default 47 if ARM64_VA_BITS_47
+diff --git a/arch/arm64/include/asm/cstar.h b/arch/arm64/include/asm/cstar.h
+--- a/arch/arm64/include/asm/cstar.h
++++ b/arch/arm64/include/asm/cstar.h
+@@ -2,8 +2,68 @@
+ #ifndef __ASM_ARM64_CSTAR_H
+ #define __ASM_ARM64_CSTAR_H
+ 
++#include <linux/build_bug.h>
+ #include <linux/init.h>
+ #include <linux/types.h>
++#include <asm/memory.h>
++#include <asm/pgtable-hwdef.h>
++
++/*
++ * The VA width is the inherited T1SZ: 64 - 25 with 16K pages (A9 and
++ * later), 64 - 26 with 4K pages (XNU 12.4 on the A8). Linux indexes the
++ * inherited root with pgd_index() and the early mapper with va & ~PAGE_OFFSET;
++ * both hit the hardware slot only when VA_BITS = 64 - T1SZ.
++ */
++#ifdef CONFIG_ARM64_CSTAR
++#ifdef CONFIG_ARM64_4K_PAGES
++#if VA_BITS != 38
++#error "C* with 4K pages needs ARM64_VA_BITS_38"
++#endif
++/*
++ * These map the linear map page by page; the monitor's walk would take
++ * 512 times longer. (Not a Kconfig dependency: that would be circular.)
++ */
++#if defined(CONFIG_KFENCE) || defined(CONFIG_DEBUG_PAGEALLOC) || \
++	defined(CONFIG_KASAN)
++#error "C* with 4K pages excludes KFENCE, DEBUG_PAGEALLOC and KASAN"
++#endif
++/* RAM up to 2 GiB: root slots 1 and 2 (A8 boards have 1 or 2 GiB). */
++#define CSTAR_LM_SLOTS		2
++#else
++#if VA_BITS != 39
++#error "C* with 16K pages needs ARM64_VA_BITS_39"
++#endif
++#define CSTAR_LM_SLOTS		1
++#endif
++
++/*
++ * Root slots Linux may populate. The linear map starts one slot above
++ * PAGE_OFFSET (memstart_addr is one slot below the start of RAM); everything
++ * else lies in [MODULES_VADDR, CSTAR_VA_END). Every other slot belongs to the
++ * previous OS and is never written.
++ */
++#define CSTAR_SLOT(va)		(((va) >> PGDIR_SHIFT) & (PTRS_PER_PGD - 1))
++#define CSTAR_LM_SLOT_FIRST	1
++#define CSTAR_LM_SLOT_LAST	(CSTAR_LM_SLOT_FIRST + CSTAR_LM_SLOTS - 1)
++#define CSTAR_HI_SLOT_FIRST	CSTAR_SLOT(MODULES_VADDR)
++#define CSTAR_HI_SLOT_LAST	CSTAR_SLOT(CSTAR_VA_END - 1)
++
++#ifdef CONFIG_ARM64_16K_PAGES
++/* The iPad's slots: linear map 1, the rest 5 and 6 (XNU uses 0, 4, 7). */
++static_assert(CSTAR_LM_SLOT_LAST == 1 && CSTAR_HI_SLOT_FIRST == 5 &&
++	      CSTAR_HI_SLOT_LAST == 6);
++#else
++/* The iPod's: 1..2 and 129..191 (XNU 12.4 uses 0, 128, 192..207). */
++static_assert(CSTAR_LM_SLOT_LAST == 2 && CSTAR_HI_SLOT_FIRST == 129 &&
++	      CSTAR_HI_SLOT_LAST == 191);
++#endif
++
++static __always_inline bool cstar_linux_slot(unsigned long slot)
++{
++	return (slot >= CSTAR_LM_SLOT_FIRST && slot <= CSTAR_LM_SLOT_LAST) ||
++	       (slot >= CSTAR_HI_SLOT_FIRST && slot <= CSTAR_HI_SLOT_LAST);
++}
++#endif /* CONFIG_ARM64_CSTAR */
+ 
+ struct cstar_regs {
+ 	u64 ttbr1;
+diff --git a/arch/arm64/include/asm/kernel-pgtable.h b/arch/arm64/include/asm/kernel-pgtable.h
+--- a/arch/arm64/include/asm/kernel-pgtable.h
++++ b/arch/arm64/include/asm/kernel-pgtable.h
+@@ -60,7 +60,7 @@
+ 	+ EARLY_LEVEL(2, (lvls), (vstart), (vend), add)	/* each entry needs a next level page table */	\
+ 	+ EARLY_LEVEL(1, (lvls), (vstart), (vend), add))/* each entry needs a next level page table */
+ #define INIT_DIR_SIZE (PAGE_SIZE * (EARLY_PAGES(SWAPPER_PGTABLE_LEVELS, KIMAGE_VADDR, _end, EXTRA_PAGE) \
+-				    + EARLY_SEGMENT_EXTRA_PAGES))
++				    + EARLY_SEGMENT_EXTRA_PAGES + CSTAR_EARLY_EXTRA_PAGES))
+ 
+ /*
+  * C* adds the inherited TTBR1 root page to the initial ID map; it can be far
+@@ -88,6 +88,11 @@
+  * SWAPPER_BLOCK_SIZE-unaligned boundaries.
+  */
+ #define EARLY_SEGMENT_EXTRA_PAGES (KERNEL_SEGMENT_COUNT + 2)
++/*
++ * C* maps the page at swapper_pg_dir to the inherited root, which splits
++ * the block that holds it: one more level-3 table.
++ */
++#define CSTAR_EARLY_EXTRA_PAGES		__is_defined(CONFIG_ARM64_CSTAR)
+ /*
+  * The initial ID map consists of the kernel image, mapped as two separate
+  * segments, and may appear misaligned wrt the swapper block size. This means
+@@ -98,6 +103,7 @@
+ #define EARLY_IDMAP_EXTRA_FDT_PAGES	2
+ #else
+ #define EARLY_SEGMENT_EXTRA_PAGES	0
++#define CSTAR_EARLY_EXTRA_PAGES		0
+ #define EARLY_IDMAP_EXTRA_PAGES		0
+ #define EARLY_IDMAP_EXTRA_FDT_PAGES	0
+ #endif
+diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
+--- a/arch/arm64/include/asm/memory.h
++++ b/arch/arm64/include/asm/memory.h
+@@ -46,7 +46,17 @@
+ #define KIMAGE_VADDR		(MODULES_END)
+ #define MODULES_END		(MODULES_VADDR + MODULES_VSIZE)
+ #ifdef CONFIG_ARM64_CSTAR
++/*
++ * Modules, the image, vmalloc, vmemmap, PCI I/O and the fixmap lie between
++ * MODULES_VADDR and CSTAR_VA_END, in root slots the previous OS leaves
++ * empty: 5..6 of 8 with 16K pages (XNU uses 0, 4, 7), 129..191 of 256 with
++ * 4K pages (XNU 12.4 uses 0, 128, 192..207). asm/cstar.h derives the slots.
++ */
++#ifdef CONFIG_ARM64_4K_PAGES
++#define MODULES_VADDR		UL(0xffffffe040000000)
++#else
+ #define MODULES_VADDR		UL(0xffffffd000000000)
++#endif
+ #define CSTAR_VA_END		UL(0xfffffff000000000)
+ #else
+ #define MODULES_VADDR		(_PAGE_END(VA_BITS_MIN))
+diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
+--- a/arch/arm64/include/asm/pgtable.h
++++ b/arch/arm64/include/asm/pgtable.h
+@@ -1631,7 +1631,12 @@ static inline void update_mmu_cache_range(struct vm_fault *vmf,
+ 
+ static inline bool pud_sect_supported(void)
+ {
+-	return PAGE_SIZE == SZ_4K;
++	/*
++	 * C*: the resident monitor walks the inherited TTBR1 tree and rejects a
++	 * level-1 block in any root slot. This is the only way to one (linear
++	 * map, huge vmap and ioremap, PUD hugetlb).
++	 */
++	return PAGE_SIZE == SZ_4K && !IS_ENABLED(CONFIG_ARM64_CSTAR);
+ }
+ 
+ 
+diff --git a/arch/arm64/include/asm/setup.h b/arch/arm64/include/asm/setup.h
+--- a/arch/arm64/include/asm/setup.h
++++ b/arch/arm64/include/asm/setup.h
+@@ -22,7 +22,13 @@ static inline bool arch_parse_debug_rodata(char *arg)
+ 		return false;
+ 
+ 	if (!strcmp(arg, "on")) {
+-		rodata_enabled = rodata_full = true;
++		rodata_enabled = true;
++		/*
++		 * C* with 4K pages: a page-granular linear map makes the resident
++		 * monitor's table walk 512 times longer; keep it in 2 MiB blocks.
++		 */
++		rodata_full = !(IS_ENABLED(CONFIG_ARM64_CSTAR) &&
++				IS_ENABLED(CONFIG_ARM64_4K_PAGES));
+ 		return true;
+ 	}
+ 
+diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -13,6 +13,9 @@
+ #include <asm/pgalloc.h>
+ #include <asm/pgtable.h>
+ #include <asm/tlbflush.h>
++#if defined(CONFIG_ARM64_CSTAR) && defined(CONFIG_ARM64_4K_PAGES)
++#include <asm/cstar.h>
++#endif
+ 
+ #include "pi.h"
+ 
+@@ -308,6 +311,32 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+ 		remap_idmap_for_lpa2();
+ 
+ #ifdef CONFIG_ARM64_CSTAR
++#ifdef CONFIG_ARM64_4K_PAGES
++	{
++		u64 ttbr1 = read_sysreg(ttbr1_el1);
++		u64 tcr = read_sysreg(tcr_el1);
++		pgd_t *root = (pgd_t *)(ttbr1 & GENMASK_ULL(47, PAGE_SHIFT));
++		const u64 geometry = TCR_EL1_T0SZ_MASK | TCR_EL1_TG0_MASK |
++				     TCR_EL1_T1SZ_MASK | TCR_EL1_TG1_MASK;
++		unsigned long i;
++		bool bad;
++
++		/*
++		 * The inherited regime must be the one this image is built
++		 * for (4K, T1SZ = T0SZ = 64 - VA_BITS), the root one page
++		 * (Linux aliases it at swapper_pg_dir), and every slot Linux
++		 * can ever populate empty. Nothing can be reported yet.
++		 */
++		bad = (ttbr1 & GENMASK_ULL(PAGE_SHIFT - 1, 1)) ||
++		      (tcr & geometry) != (TCR_T0SZ(VA_BITS) | TCR_TG0_4K |
++					   TCR_T1SZ(VA_BITS) | TCR_TG1_4K);
++		for (i = 0; i < PTRS_PER_PGD && !bad; i++)
++			bad = cstar_linux_slot(i) && pgd_val(root[i]);
++		if (bad)
++			while (true)
++				asm volatile("wfe");
++	}
++#else
+ 	{
+ 		pgd_t *root = (pgd_t *)(read_sysreg(ttbr1_el1) &
+ 					  GENMASK_ULL(47, PAGE_SHIFT));
+@@ -317,6 +346,7 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+ 			while (true)
+ 				asm volatile("wfe");
+ 	}
++#endif
+ #endif
+ 	va_base = KIMAGE_VADDR + kaslr_offset;
+ 	map_kernel(kaslr_offset, va_base - pa_base, root_level);
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -23,6 +23,7 @@
+ #include <asm/early_ioremap.h>
+ #include <asm/memory.h>
+ #include <asm/pgtable.h>
++#include <asm/sections.h>
+ #include <asm/sysreg.h>
+ #include <asm/traps.h>
+ #include <asm/fpsimd.h>
+@@ -110,6 +111,24 @@ void __init cstar_init(void)
+ 	    cstar_root_pa < cstar_phys_base ||
+ 	    cstar_root_pa > cstar_phys_base + cstar_mem_size - PAGE_SIZE)
+ 		panic("CSTAR: loader memory window or keep bitmap missing/invalid");
++#ifdef CONFIG_ARM64_4K_PAGES
++	/*
++	 * The early tables (init_pg_dir) and the fixmap tables are in the
++	 * image, and 4K C* removes all memory outside the window.
++	 */
++	{
++		phys_addr_t start = __pa_symbol(_text), end = __pa_symbol(_end);
++
++		if (start < cstar_phys_base ||
++		    end > cstar_phys_base + cstar_mem_size)
++			panic("CSTAR: image %pa..%pa outside the window",
++			      &start, &end);
++	}
++	pr_warn("CSTAR 4K: window %pa+%pa, slots %d..%d and %d..%d\n",
++		&cstar_phys_base, &cstar_mem_size, CSTAR_LM_SLOT_FIRST,
++		CSTAR_LM_SLOT_LAST, (int)CSTAR_HI_SLOT_FIRST,
++		(int)CSTAR_HI_SLOT_LAST);
++#endif
+ }
+ 
+ void __init cstar_reserve_keep(void)
+@@ -120,6 +139,13 @@ void __init cstar_reserve_keep(void)
+ 	bool in_run = false;
+ 
+ 	memblock_remove(cstar_phys_base + cstar_mem_size, ULLONG_MAX);
++#ifdef CONFIG_ARM64_4K_PAGES
++	/*
++	 * Every table the monitor's walk reaches must lie in the boot-args
++	 * window: nothing below it may ever be allocated either.
++	 */
++	memblock_remove(0, cstar_phys_base);
++#endif
+ 	bits = early_memremap(cstar_keep_pa, cstar_keep_len);
+ 	if (!bits)
+ 		panic("CSTAR: keep bitmap cannot be mapped");
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -223,7 +223,19 @@ void __init arm64_memblock_init(void)
+ 	/*
+ 	 * Select a suitable value for the base of physical memory.
+ 	 */
+-#ifdef CONFIG_ARM64_CSTAR
++#if defined(CONFIG_ARM64_CSTAR) && defined(CONFIG_ARM64_4K_PAGES)
++	/*
++	 * RAM starts at root slot 1 (slot 0 is the previous OS's), 1 GiB
++	 * aligned so that linear VA and PA agree modulo 2 MiB, and has to
++	 * end inside the linear-map slots the early mapper found empty.
++	 */
++	memstart_addr = (s64)round_down(memblock_start_of_DRAM(),
++					ARM64_MEMSTART_ALIGN) - (s64)PGDIR_SIZE;
++	if (memblock_end_of_DRAM() - memstart_addr >
++	    (CSTAR_LM_SLOT_LAST + 1) * PGDIR_SIZE)
++		panic("CSTAR: RAM does not fit in root slots %d..%d",
++		      CSTAR_LM_SLOT_FIRST, CSTAR_LM_SLOT_LAST);
++#elif defined(CONFIG_ARM64_CSTAR)
+ 	memstart_addr = (s64)memblock_start_of_DRAM() - BIT_ULL(36);
+ #else
+ 	memstart_addr = round_down(memblock_start_of_DRAM(),
+diff --git a/arch/arm64/mm/mmu.c b/arch/arm64/mm/mmu.c
+--- a/arch/arm64/mm/mmu.c
++++ b/arch/arm64/mm/mmu.c
+@@ -75,8 +75,19 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
+ #ifdef CONFIG_ARM64_CSTAR
+ 	unsigned int slot = pgdp - swapper_pg_dir;
+ 
++#ifdef CONFIG_ARM64_4K_PAGES
++	/*
++	 * 256 slots, most of them XNU's: only Linux's own, and never a level-1
++	 * block, which the resident monitor rejects.
++	 */
++	if (WARN_ON_ONCE(!cstar_linux_slot(slot)) ||
++	    WARN_ON_ONCE(pgd_val(pgd) &&
++			 (pgd_val(pgd) & PUD_TYPE_MASK) != PUD_TYPE_TABLE))
++		return;
++#else
+ 	if (WARN_ON_ONCE(slot == 0 || slot == 4 || slot == 7))
+ 		return;
++#endif
+ #endif
+ 
+ 	/*
+diff --git a/arch/arm64/mm/pageattr.c b/arch/arm64/mm/pageattr.c
+--- a/arch/arm64/mm/pageattr.c
++++ b/arch/arm64/mm/pageattr.c
+@@ -85,7 +85,9 @@ static const struct mm_walk_ops pageattr_ops = {
+ 	.pte_entry	= pageattr_pte_entry,
+ };
+ 
+-bool rodata_full __ro_after_init = true;
++/* C* with 4K pages defaults to rodata=noalias; see arch_parse_debug_rodata(). */
++bool rodata_full __ro_after_init = !(IS_ENABLED(CONFIG_ARM64_CSTAR) &&
++				     IS_ENABLED(CONFIG_ARM64_4K_PAGES));
+ 
+ bool can_set_direct_map(void)
+ {
+-- 
+2.51.0
+
