@@ -1,6 +1,6 @@
 # Starting Linux from a running iOS on Apple A9 and A8
 
-Last checked against our flight records on 23 December 2026.
+Last checked against our flight records on 23 December 2026 (evening run included).
 
 This describes how the iPad 5 (iPad6,11 / J71t, Apple A9, iOS 16.7.10) leaves a
 running, jailbroken iOS and runs Orchard Linux, without DFU mode. The iPod
@@ -18,7 +18,14 @@ monitor image (SHA-256 `c463fae0…4691`) **[static, both firmware files
 compared]**. Only the bundled drivers differ. For the iOS side that moved one
 address the loader uses, a pointer slot in driver data; the loader now finds it
 at run time, and that search returned the expected slot on a 16.7.16 iPad
-**[device, read-only check]**. No start from iOS has been run on 16.7.16 yet.
+**[device]**. The first start from iOS on 16.7.16 ran on 23 December 2026, to
+the desktop, with no cable **[device]**.
+
+iBoot does not put the kernel at the same physical address on every install.
+After a restore of the same iPad, the whole memory map (kernel, device tree,
+SEP firmware, boot arguments) was 0x80000 lower, with the same sizes
+**[device]**. Nothing may assume a physical address: the loader takes a fresh
+copy of Apple's device tree before every start and m1n1 reads the map from it.
 
 ## What works and what does not
 
@@ -34,22 +41,28 @@ iPad 5, A9:
   cpufreq fix on 23 November]**. Most of that needs no driver change because m1n1 puts the
   hardware back first; several drivers do carry a patch for the start from iOS
   (see "Hardware after iOS").
+- The native display driver takes over the panel iOS left running, and the
+  desktop runs on the GPU **[device, 23 December, iOS 16.7.16]**.
+- The app is a normally signed app (developer certificate; no private
+  entitlements). It is sandboxed, so it asks a small root helper, installed on
+  the jailbreak side, to run the loader **[device, 23 December]**.
 - Two-core soak: 11.15 million monitor handshakes in 8,673 s **[device,
   19 November]**. That kernel still had the FP-state bug described below; the
   fixed kernel passed 8,368 checksum rounds with no bad result **[device]**.
 
 Open on the A9:
 
-- The native display driver: it declined the pipe iOS left running on the
-  flight of 22 November, and the screen ran on the simple framebuffer. m1n1
-  has since gained a scanout hand-off; we have no log that shows the native
-  driver taking over.
 - Sound: the speaker card registers (23 November); playback from an iOS start
   is not recorded as tested.
 - Suspend is built and not flown. No restart into another kernel.
-- The daily Orchard kernel does not carry the option yet. One branch that serves
-  both the DFU start and the iOS start is built and not flown.
-- The cost of a handshake in Linux is not measured. Do not quote a figure.
+- The daily Orchard kernel does not carry the option yet. One branch on the
+  current Orchard kernel that serves both starts ran from iOS on 23 December
+  **[device]**; its start from DFU is not flown.
+- The cost of a handshake: a first figure is 44 timer ticks (about 1.85 µs at
+  24 MHz) per handshake, FP save included, averaged over 91,315 handshakes on
+  an idle desktop **[device, 23 December]**. Not a benchmark.
+- Off in that run, not tried from iOS: camera, video decoder, Touch ID (SEP),
+  suspend.
 
 ## The problem
 
@@ -175,7 +188,7 @@ today's fix **[device unless marked]**:
 | Charger | input-suspend bit left set; also an input limit from the wrong USB identity | clear the bit at probe; use Orchard's USB identity | kernel; m1n1 |
 | SmartIO | still running | quiesce its mailboxes, then stop its CPU; the step runs, its effect was not checked separately | m1n1 |
 | AOP | still running, with SPI channels active | m1n1 stops the channels, checks the stopped state and passes a certificate; the driver then takes the AOP over. Crashed on 22 November, works since 23 November | m1n1 and kernel |
-| Display | pipe left running | simple framebuffer works; m1n1 hands the scanout off in the cold state; native driver taking over is not confirmed | m1n1, open |
+| Display | pipe left running | m1n1 hands the scanout off in the cold state; the native driver takes the live panel over (23 December) | m1n1 and kernel |
 
 ## Differences on the A8 (iPod touch 6)
 

@@ -52,7 +52,7 @@ grows by one operation, for everyone.
 | `domain_on name` / `domain_off name` | leave a domain as iBoot does | SPI0 for the AOP, the GPU left off |
 | `iop_stop name` | quiesce and stop a coprocessor | SmartIO |
 | `iop_reload name firmware` | stop, load a clean firmware image, leave it ready to start | proposed for AOP and SmartIO |
-| `display_match` | put the display pipe in the state iBoot leaves | scanout hand-off exists; matching iBoot's state is open |
+| `display_match` | put the display pipe in the state iBoot leaves | scanout hand-off exists and the native driver takes over after it; the kernel side still carries an adoption patch |
 
 ## Per-device data
 
