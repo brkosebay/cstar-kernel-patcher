@@ -19,8 +19,12 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
 | iPad 5 (J71t) | A9, 16K pages | 16.7.10, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch. Open: AOP, native display, audio, suspend |
 | iPod touch 6 (N102) | A8, 4K pages | 12.5.8, Amethyst | Shell over USB on one core, from RAM, with a computer. Open: storage, second core, install |
 
-Details and evidence: [docs/METHOD.md](docs/METHOD.md). What comes next:
-[docs/PLAN.md](docs/PLAN.md).
+- [docs/METHOD.md](docs/METHOD.md): how it works, and the evidence.
+- [docs/WATCHTOWER.md](docs/WATCHTOWER.md): what the A9 monitor of iOS 16.7.10
+  checks, from reversing it. Section 9 is the list a kernel must hold true.
+- [docs/PORTING.md](docs/PORTING.md): the steps for another device, with what
+  to check at each.
+- [docs/PLAN.md](docs/PLAN.md): what comes next.
 
 ## What is here
 

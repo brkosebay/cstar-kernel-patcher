@@ -1,0 +1,166 @@
+address,name,kind,comment
+0x4100000000,wt_image_base_reset_trampoline,data,"Mach-O header; first 16 bytes overwritten at cold boot with ldr x1,[pc,#8]; br x1; .quad phys(wt_warm_entry)"
+0x4100001000,wt_link_image_end,data,quad 0x4100014000
+0x4100001008,wt_link_text_start,data,quad 0x4100000000
+0x4100001010,wt_link_text_end,data,quad 0x4100007170
+0x4100001018,wt_link_data_start,data,quad 0x4100008000
+0x4100001020,wt_link_data_end,data,quad 0x4100013468
+0x4100001028,wt_pt_alloc_page,function,bump-allocate one zeroed 16K EL3 table page; 0 when pool is full
+0x4100001088,wt_read64,function,return *x0
+0x4100001090,wt_write64,function,*x0 = x1
+0x4100001098,wt_el3_map_self,function,"build monitor EL3 mappings: identity, 0x4000000000 alias, link-base alias"
+0x4100001178,wt_el3_map_image_at,function,"map monitor region at one virtual base (text RX, data RW NX, rest RW NX); hangs on inconsistency"
+0x4100001388,wt_pt_map_recursive,function,"(level, target, table, va, pa, attr, count, split) recursive EL3 table writer"
+0x410000161c,wt_pt_map_range,function,"(table, vbase, pbase, off, size, attr) 16K pages at the ends, 32M blocks in the middle"
+0x4100001744,wt_pt_alias_l2,function,copy level-2 entries from one virtual base to another
+0x4100001840,wt_pad_word_3830_a,data,unreferenced word 0x00003830
+0x4100001844,wt_warm_entry,function,mov x0 xzr; falls into wt_el3_entry; reset trampoline target
+0x4100001848,wt_el3_entry,function,"cold (x0!=0) / warm (x0==0) EL3 entry; eret to [0x4100013028] at EL1t, registers zero"
+0x41000019a8,wt_el3_entry_high,label,continuation at link address after SCTLR_EL3 is set
+0x4100001928,wt_hang_core_id,label,b . when MPIDR_EL1 & 0xff >= 3
+0x4100001a60,wt_reset_trampoline_template,data,"ldr x1,[pc,#8]; br x1 (copied to image base)"
+0x4100001a68,wt_reset_trampoline_target,data,quad written at cold boot with runtime address of wt_warm_entry
+0x4100001a70,wt_lit_tcr_el3,data,quad 0x1a511
+0x4100001a78,wt_lit_mair_el3,data,quad 0xf44f04bb44ff
+0x4100001a80,wt_lit_vbar_el3,data,quad 0x4100004000
+0x4100001a88,wt_lit_stack_base,data,quad 0x4100010000
+0x4100001a90,wt_lit_entry_high,data,quad 0x41000019a8
+0x4100001aa0,wt_cold_stack,data,4K cold-boot stack inside __text (top 0x4100002a90)
+0x4100003000,wt_pad_word_3830_b,data,unreferenced word 0x00003830
+0x4100004000,wt_el3_vectors,label,VBAR_EL3
+0x4100004000,wt_vec_cur_sp0_sync,function,b . (hang)
+0x4100004080,wt_vec_cur_sp0_irq,function,b . (hang)
+0x4100004100,wt_vec_cur_sp0_fiq,function,b . (hang)
+0x4100004180,wt_vec_cur_sp0_serror,function,b . (hang)
+0x4100004200,wt_vec_cur_spx_sync,function,b . (hang); an EL3 abort ends here
+0x4100004280,wt_vec_cur_spx_irq,function,b . (hang)
+0x4100004300,wt_vec_cur_spx_fiq,function,b . (hang)
+0x4100004380,wt_vec_cur_spx_serror,function,b . (hang)
+0x4100004400,wt_vec_lower64_sync,function,"save x0-x17,x29,x30; bl wt_exception_dispatch; restore; eret"
+0x4100004480,wt_vec_lower64_irq,function,"TPIDR_EL3=TTBR1_EL1; SCR_EL3=0x431; CPACR_EL1=0x100000; CPTR_EL3=0x80000000; eret (x0 parked in FAR_EL3)"
+0x4100004500,wt_vec_lower64_fiq,function,b . (hang); never routed
+0x4100004580,wt_vec_lower64_serror,function,b . (hang); never routed
+0x4100004600,wt_vec_lower32_sync,function,b . (hang)
+0x4100004680,wt_vec_lower32_irq,function,b . (hang)
+0x4100004700,wt_vec_lower32_fiq,function,b . (hang)
+0x4100004780,wt_vec_lower32_serror,function,b . (hang)
+0x4100004784,blake2b_init_key,function,"(ctx, outlen, key, keylen); always outlen 0x20, no key"
+0x4100004934,blake2b_update,function,"(ctx, data, len)"
+0x41000049c0,blake2b_compress,function,"(ctx, is_last) 12 rounds"
+0x4100004d88,blake2b_final,function,"(ctx, out)"
+0x4100004e2c,blake2b_oneshot,function,"(out, outlen, key, keylen, in, inlen)"
+0x4100005164,wt_parse_kernel_macho_policy,function,"(heap, heap_size, x8=out) read kernel load commands; build hash list, policy list, 16K and 32M policy maps"
+0x410000588c,wt_build_l2_policy_map,label,32M map builder; compares monitor .bss words instead of the 16K map (see FUNCTION-MAP section 8)
+0x41000056c8,wt_parser_hangs,label,18 consecutive b . for parser sanity failures (0x56c8..0x570c)
+0x4100005a68,wt_build_reference_digests,function,BLAKE2b-256 of every 4K piece of every hash-list segment
+0x4100005b54,wt_primary_init,function,"cold init: checks, EL3 identity map of [physBase,physBase+memSize), state reset, parser, arm CPACR trap"
+0x4100005cf4,wt_secondary_init,function,warm init: arm CPACR trap; TPIDR_EL3 = saved TTBR1
+0x4100005d34,wt_exception_dispatch,function,"lower-EL sync handler: handshake schedule, content step, table walker, register compare, smc"
+0x4100005dc8,wt_content_step,label,even work counter: hash up to 0x80 bytes or finalize+compare
+0x4100005e30,wt_walk_check_entry,label,odd work counter with pending entry: policy select and leaf check
+0x4100005f08,wt_inject_code6_entry_type,label,inline inject: L1 block or L3 0b01
+0x4100005f64,wt_register_compare,label,"SCTLR low32, TCR, TTBR1 (vs TPIDR_EL3 and saved), VBAR; code 8 FAR 0..3"
+0x4100005fc0,wt_walk_descend,label,descend from current level to next leaf/invalid/block with window check
+0x4100006070,wt_inject_code6_window_child,label,inline inject: descended table outside DRAM window
+0x41000060e8,wt_walk_leaf_mask_check,label,(entry & mask) == expected else code 7
+0x4100006100,wt_walk_advance,label,advance cursor / pop levels / wrap
+0x41000061b8,wt_accept_epilogue,label,SCR_EL3=0x6b3; CPTR_EL3=0; CPACR_EL1=0x300000; ELR_EL3+=4
+0x41000061f4,wt_policy_text_exec,label,"mask 0x000ffffffffff0c0, expected linear PA | AP RO"
+0x410000623c,wt_policy_data,label,"mask 0x004ffffffffff000, expected linear PA | UXN"
+0x41000062b4,wt_smc_dispatch,label,"ESR 0x5e000011: x0 0x800 set entry, 0x801 lockdown, 0x802 fault 5, else fault 2"
+0x41000062f4,wt_walk_wrap,label,cursor back to start VA
+0x410000635c,wt_inject_code6_window_cur,label,inline inject: current table outside DRAM window
+0x41000063e8,wt_smc_set_entry,label,smc 0x800: [0x4100013028] = x1 under lock; no validation
+0x4100006444,wt_smc_lockdown,label,smc 0x801
+0x41000064a8,wt_inject_el1_fault,function,"(code, far) ESR_EL1=0xbf5754cc, FAR_EL1, ELR_EL3=VBAR+0x180, CPACR_EL1=0x100000, sticky=1"
+0x4100006520,wt_lockdown,function,"second call: fault 4; first: digests, save SCTLR/TCR/TTBR1/VBAR, walker init, SCR_EL3 |= 0x80"
+0x410000672c,wt_content_finalize_compare,function,finalize piece digest; compare with reference; mismatch = fault 1 with FAR = piece VA
+0x41000067d0,wt_content_advance,function,next piece or next segment; restart digest
+0x4100006860,bcopy,function,unreferenced; falls into memmove
+0x4100006870,memmove,function,
+0x4100006a10,bzero,function,unreferenced
+0x4100006a80,memset,function,
+0x4100006b20,wt_vec_index_0_15_a,data,16 bytes 00..0f
+0x4100006b30,memcmp,function,unreferenced
+0x4100006bc4,wt_memcmp_ct,function,data-independent compare; non-zero if different
+0x4100006c0c,wt_bcmp_ct_unused,function,unreferenced fragment
+0x4100006c40,memset_pattern4,function,unreferenced
+0x4100006c60,memset_pattern8,function,unreferenced
+0x4100006c80,memset_pattern16,function,unreferenced
+0x4100006d4c,strncmp,function,
+0x4100006da0,wt_vec_index_0_15_b,data,16 bytes 00..0f then 16 zero bytes
+0x4100006dc0,strnlen,function,unreferenced
+0x4100006e60,strlen,function,only reached from strnlen
+0x4100006ed0,blake2b_iv_1_7,data,BLAKE2b IV words 1..7
+0x4100006f10,blake2b_sigma,data,12 x 16 bytes
+0x4100006fd0,wt_span_init,data,"{~0, 0} initial span min and size"
+0x4100006fe0,str_TEXT_EXEC,data,__TEXT_EXEC
+0x4100006fec,str_PLK_TEXT_EXEC,data,__PLK_TEXT_EXEC
+0x4100006ffc,str_TEXT,data,__TEXT
+0x4100007003,str_PRELINK_TEXT,data,__PRELINK_TEXT
+0x4100007012,str_DATA_CONST,data,__DATA_CONST
+0x410000701f,str_PLK_DATA_CONST,data,__PLK_DATA_CONST
+0x4100007030,str_DATA,data,__DATA
+0x4100007037,str_PRELINK_DATA,data,__PRELINK_DATA
+0x4100008000,wt_pt_pool_used,data,bytes handed out by wt_pt_alloc_page
+0x410000c000,wt_el3_root_table,data,EL3 root translation table (16K)
+0x4100010000,wt_el3_stacks,data,3 x 4K per-core EL3 stacks
+0x4100013000,wt_boot_struct,data,"copy of monitor boot structure (0x60): +0 version(3|4) +8 virt base +0x10 phys base +0x18 size +0x20 boot_args ptr +0x28 EL1 entry +0x38/+0x48 kernel header offsets"
+0x4100013028,wt_el1_entry,data,eret target of every entry; overwritten by smc 0x800
+0x4100013060,wt_boot_args_copy,data,copy of kernel boot_args (0x170)
+0x4100013068,wt_ba_virt_base,data,
+0x4100013070,wt_ba_phys_base,data,lower bound of the allowed table window
+0x4100013078,wt_ba_mem_size,data,window size
+0x41000131d0,wt_virt_base,data,
+0x41000131d8,wt_phys_base,data,
+0x41000131e0,wt_boot_field_40,data,written; never read
+0x41000131e8,wt_boot_field_38,data,
+0x41000131f0,wt_boot_field_48,data,
+0x4100013200,wt_alias_flag,data,byte = 1
+0x4100013208,wt_pt_pool_base,data,
+0x4100013210,wt_region_phys_end,data,
+0x4100013218,wt_region_phys_base,data,
+0x4100013220,wt_heap_cursor,data,
+0x4100013228,wt_heap_left,data,
+0x4100013230,wt_parse_hash_list,data,
+0x4100013238,wt_parse_policy_list,data,
+0x4100013240,wt_parse_l3_map,data,
+0x4100013248,wt_parse_l2_map,data,
+0x4100013250,wt_parse_span_base,data,
+0x4100013258,wt_parse_span_size,data,
+0x4100013260,wt_enabled,data,byte; only store is strb 1 at 0x4100005b6c
+0x4100013268,wt_duty_cycle,data,byte = 1
+0x4100013269,wt_locked_down,data,byte
+0x4100013270,wt_heap_start,data,written; never read
+0x4100013278,wt_lock,data,ldaxr/stlxr lock
+0x4100013280,wt_trap_counter,data,bit 2 set = idle trap
+0x4100013288,wt_work_counter,data,bit 0: 0 content step; 1 table step
+0x4100013290,wt_violated,data,sticky flag
+0x4100013298,wt_hash_list,data,
+0x41000132a0,wt_policy_list,data,
+0x41000132a8,wt_l3_map,data,2 bits per 16K page
+0x41000132b0,wt_l2_map,data,2 bits per 32M block
+0x41000132b8,wt_span_base,data,
+0x41000132c0,wt_span_size,data,
+0x41000132d0,wt_leaf_mask,data,
+0x41000132d8,wt_leaf_expected,data,
+0x41000132e0,wt_last_entry,data,written; never read
+0x41000132e8,wt_saved_sctlr_lo,data,
+0x41000132f0,wt_saved_tcr,data,
+0x41000132f8,wt_saved_ttbr1,data,
+0x4100013300,wt_saved_vbar,data,
+0x4100013308,wt_walk_cursor_va,data,
+0x4100013310,wt_walk_start_level,data,byte
+0x4100013312,wt_walk_root_count,data,u16
+0x4100013318,wt_walk_start_va,data,
+0x4100013320,wt_walk_table_pa,data,4 x 8 per level
+0x4100013340,wt_walk_index,data,4 x u16 per level
+0x4100013348,wt_walk_level,data,byte
+0x4100013350,wt_walk_entry_pending,data,u32
+0x4100013358,wt_blake2b_ctx,data,0xe0 bytes
+0x4100013438,wt_content_node,data,
+0x4100013440,wt_content_seg_left,data,
+0x4100013448,wt_content_piece_left,data,
+0x4100013450,wt_content_piece_pa,data,
+0x4100013458,wt_content_ptr_pa,data,
+0x4100013460,wt_content_piece_done,data,u32
