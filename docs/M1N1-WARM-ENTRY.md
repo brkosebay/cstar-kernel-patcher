@@ -46,7 +46,7 @@ grows by one operation, for everyone.
 |---|---|---|
 | `write32 addr value mask` | set a register to its cold value | voltage sequencer mode, clock sources, PLL5 for the GPU, PMGR save latch |
 | `wait32 addr mask value timeout` | wait for a status | PLL lock, power state reached |
-| `percpu write` | the same, executed on every core | idle controls, CPU performance state |
+| `percpu write` | the same, executed on every core | idle controls |
 | `pin_irq_off pin` | disarm a pin left as an interrupt | ten pins; one stormed a core |
 | `domain_cycle name` | power a domain off and on | not used yet; the general tool for blocks with no state worth keeping |
 | `domain_on name` / `domain_off name` | leave a domain as iBoot does | SPI0 for the AOP, the GPU left off |
@@ -96,11 +96,10 @@ m1n1 steps that already exist:
 |---|---|
 | m1n1: GPIO interrupt modes off | `pin_irq_off` lines |
 | m1n1: voltage sequencer, clock sources, PLL5, PMGR latch | `write32` and `wait32` lines |
-| m1n1: CPU performance state | `percpu write` |
-| kernel: CPU idle controls | `percpu write` in m1n1; drop the kernel patch |
-| kernel: cpufreq voltage controller left off | `write32` in m1n1; drop the kernel patch |
+| kernel: CPU idle controls | `percpu write` in m1n1 (written on a branch, not flown); then drop the kernel patch |
+| kernel: cpufreq voltage controller left off | open. Running m1n1's cold CPU frequency setup on the warm path froze before Linux twice and was reverted; the cause is not known. Needs a device test of the kernel's shorter sequence in m1n1 |
 | kernel: PCIe storage controller reset | probably drop; the clocks were the fix. Else `domain_cycle` |
-| kernel: charger input left suspended | needs m1n1 to reach the charger chip over its bus, or a general fix in the driver |
+| kernel: charger input left suspended | stays in the driver for now. m1n1's I2C code has never run on an A-series chip and cannot address the charger's 16-bit registers. The driver's fix is keyed on the bit itself, so it is already a general fix |
 | m1n1 and kernel: AOP hand-off to a running AOP | `iop_reload`; the kernel then starts it as on a cold boot |
 | m1n1: SmartIO stop | `iop_stop`, later `iop_reload` |
 | m1n1: display scanout hand-off; kernel: display adoption | `display_match` |

@@ -170,7 +170,7 @@ today's fix **[device unless marked]**:
 | GPU | hold bits set in the voltage sequencer; the SoC locks up when the GPU starts | release them | m1n1 |
 | GPIO | ten pins armed as interrupts; one stormed CPU0 | disarm them | m1n1 |
 | CPU idle | idle controls differ from the cold values; first deep idle never returns | write the cold values on each core | kernel |
-| cpufreq | voltage controller (APSC) left off; the cluster stays on a low clock | re-enable | kernel; m1n1 also restores the CPU performance state |
+| cpufreq | voltage controller (APSC) left off; the cluster stays on a low clock | re-enable | kernel. An attempt to do it in m1n1 froze before Linux twice and was reverted; the cause was not found |
 | Touch | needs calibration data from the device tree step | run Orchard's normal step | m1n1 |
 | Charger | input-suspend bit left set; also an input limit from the wrong USB identity | clear the bit at probe; use Orchard's USB identity | kernel; m1n1 |
 | SmartIO | still running | quiesce its mailboxes, then stop its CPU; the step runs, its effect was not checked separately | m1n1 |
