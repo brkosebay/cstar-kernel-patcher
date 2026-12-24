@@ -3,6 +3,26 @@
 Start Linux from a running, jailbroken iOS on Apple A7 to A9 devices, without
 DFU mode and without a computer.
 
+## Where it stands (24 December 2026)
+
+On an iPad 5 with a jailbroken iOS 16.7, a tap in an app starts
+[Orchard Linux](https://github.com/OrchardLinux/orchard) with the Omarchy A
+desktop. No DFU mode, no computer.
+
+- **Works:** both CPU cores, GPU, display, touch, Wi-Fi, Bluetooth, storage,
+  sensors, H.264 video, and Touch ID with the fingers enrolled in iOS (one
+  start so far).
+- **Being tested next:** Linux 7.4, Touch ID right from the start, and a
+  restart from Linux into Linux without going through iOS.
+- **Not done:** sound output is untested, suspend has passed one short cycle.
+- **Other devices:** the A8 (iPod touch 6) reaches a shell. Work in progress.
+
+**This is not an installer yet.** The kernel, the m1n1 patches, the tools and the
+documentation are here. The iOS app and its loader are not public yet, so you
+cannot repeat the start with this repository alone.
+
+## How it works, in short
+
 On these chips Apple's monitor at EL3 (WatchTower, also called KPP) keeps
 running after iOS is gone. **C\*** is a Linux kernel option under which Linux
 lives inside XNU's own page-table root and keeps the monitor satisfied, so
@@ -12,7 +32,7 @@ This is experimental, work in progress, and the layout will change. It is the
 working place for a method that should cover as many devices as possible.
 Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard/issues/994).
 
-## State
+## State per device
 
 | Device | Chip | iOS, access | State |
 |---|---|---|---|
