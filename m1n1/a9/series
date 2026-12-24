@@ -28,3 +28,9 @@
 0028-kboot-log-the-heap-peak-and-body-span-before-the-ker.patch
 0029-kboot-include-heapblock.h.patch
 0030-kboot-use-the-existing-_base-declaration.patch
+0031-warm-smp-a-cross-call-with-a-deadline-for-a-held-cor.patch
+0032-warm-a-per-board-table-of-register-fixes.patch
+0033-warm-j71t-put-the-idle-controls-in-the-cold-boot-sta.patch
+0034-warm-j71t-release-the-CPU-voltage-controller-iOS-lea.patch
+0035-warm-aop-leave-the-AOP-as-on-a-cold-start-without-a-.patch
+0036-warm-enter-from-a-C-Linux-too-and-hand-on-the-SEP-s-.patch

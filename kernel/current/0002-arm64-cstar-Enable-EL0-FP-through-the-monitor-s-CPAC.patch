@@ -1,0 +1,265 @@
+From 8000ebd59f686bbf1d6dee92c84bdd438a5e02e3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 21:21:57 +0100
+Subject: [PATCH 02/11] arm64: cstar: Enable EL0 FP through the monitor's
+ CPACR_EL1 gate
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The resident monitor turns EL0 FP/SIMD off after every interrupt it sees
+and arms a trap on the next CPACR_EL1 access. The previous OS answers
+with one fixed instruction, "msr cpacr_el1, x0" with x0 = 0x300000, while
+its own vector base is installed; the monitor then checks TTBR1_EL1,
+TCR_EL1 and SCTLR_EL1 and re-enables FP. Any other access to CPACR_EL1,
+a read included, does not return.
+
+Issue that handshake lazily. do_fpsimd_acc() used to BUG() on an EL0 FP
+trap; under CONFIG_ARM64_CSTAR it calls cstar_fp_trap(), which runs
+cstar_cpacr_gate() and returns so the instruction is retried. FP register
+state is not involved: the monitor leaves EL1 FP enabled, so the kernel's
+save and restore are unchanged.
+
+cstar_cpacr_gate() masks all exceptions, installs the inherited vector
+base that the loader passed in apple,cstar-vbar, issues the write in
+exactly the expected encoding, and restores the kernel's vector base.
+It is the only CPACR_EL1 access in the image; a build gate checks that.
+
+The handshake is refused, and the task gets SIGILL, when the kernel
+state is marked broken or when the three registers no longer hold the
+inherited values, because a rejected handshake cannot be recovered. A
+task that traps 64 times at one PC within 2 ms also gets SIGILL: the
+handshake is not taking effect.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/include/asm/cstar.h |  3 ++
+ arch/arm64/kernel/fpsimd.c     | 10 ++++
+ arch/arm64/mm/Makefile         |  2 +-
+ arch/arm64/mm/cstar-gate.S     | 32 +++++++++++
+ arch/arm64/mm/cstar.c          | 99 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 145 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm64/mm/cstar-gate.S
+
+diff --git a/arch/arm64/include/asm/cstar.h b/arch/arm64/include/asm/cstar.h
+index 5a31d06db252..57f9b92058c1 100644
+--- a/arch/arm64/include/asm/cstar.h
++++ b/arch/arm64/include/asm/cstar.h
+@@ -17,4 +17,7 @@ extern phys_addr_t cstar_root_pa;
+ void __init cstar_init(void);
+ void __init cstar_reserve_keep(void);
+ 
++struct pt_regs;
++void cstar_fp_trap(struct pt_regs *regs);
++
+ #endif
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index e48231c984b9..1f1a4b51c53c 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -38,6 +38,7 @@
+ #include <asm/exception.h>
+ #include <asm/fpsimd.h>
+ #include <asm/cpufeature.h>
++#include <asm/cstar.h>
+ #include <asm/cputype.h>
+ #include <asm/neon.h>
+ #include <asm/processor.h>
+@@ -1478,6 +1479,15 @@ void do_fpsimd_acc(unsigned long esr, struct pt_regs *regs)
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	/*
++	 * The resident monitor disables EL0 FP after each IRQ it sees.  Ask it
++	 * to re-enable FP the way the original OS does and retry the instruction.
++	 */
++	cstar_fp_trap(regs);
++	return;
++#endif
++
+ 	/*
+ 	 * When FPSIMD is enabled, we should never take a trap unless something
+ 	 * has gone very wrong.
+diff --git a/arch/arm64/mm/Makefile b/arch/arm64/mm/Makefile
+index b468826f2fa5..f32beeaaf490 100644
+--- a/arch/arm64/mm/Makefile
++++ b/arch/arm64/mm/Makefile
+@@ -3,7 +3,7 @@ obj-y				:= dma-mapping.o extable.o fault.o init.o \
+ 				   cache.o copypage.o flush.o \
+ 				   ioremap.o mmap.o pgd.o mem_encrypt.o mmu.o \
+ 				   context.o proc.o pageattr.o fixmap.o
+-obj-$(CONFIG_ARM64_CSTAR)	+= cstar.o
++obj-$(CONFIG_ARM64_CSTAR)	+= cstar.o cstar-gate.o
+ obj-$(CONFIG_ARM64_CONTPTE)	+= contpte.o
+ obj-$(CONFIG_HUGETLB_PAGE)	+= hugetlbpage.o
+ obj-$(CONFIG_PTDUMP)		+= ptdump.o
+diff --git a/arch/arm64/mm/cstar-gate.S b/arch/arm64/mm/cstar-gate.S
+new file mode 100644
+index 000000000000..2d093dea79b5
+--- /dev/null
++++ b/arch/arm64/mm/cstar-gate.S
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * cstar_cpacr_gate(x0 = inherited XNU VBAR_EL1)
++ *
++ * The FP-enable handshake of the original OS: `msr cpacr_el1, x0` with
++ * x0 = 0x300000, in exactly that encoding, with the inherited vector base
++ * installed around it.  This is the instruction sequence that was accepted
++ * on an iPad 5 (A9, iOS 16.7) on 2026-11-18.  All exceptions stay masked
++ * inside; there is no memory access between the two VBAR writes.
++ * CPACR_EL1 must never be read or written anywhere else.
++ */
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++
++	.section .noinstr.text, "ax"
++	.balign 64
++SYM_FUNC_START(cstar_cpacr_gate)
++	mrs	x11, daif
++	msr	daifset, #0xf
++	isb
++	mrs	x9, vbar_el1
++	mov	x10, x0
++	mov	x0, #0x300000
++	msr	vbar_el1, x10
++	isb
++	.inst	0xd5181040		// msr cpacr_el1, x0
++	isb
++	msr	vbar_el1, x9
++	isb
++	msr	daif, x11
++	ret
++SYM_FUNC_END(cstar_cpacr_gate)
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index 91d100dd95d1..08e6c42c6d50 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Keep Linux in the empty slots of the inherited XNU TTBR1 root. */
++#include <linux/atomic.h>
+ #include <linux/bitops.h>
+ #include <linux/debugfs.h>
+ #include <linux/init.h>
+@@ -9,6 +10,9 @@
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/of_fdt.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/sched/clock.h>
+ #include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <asm/cstar.h>
+@@ -16,6 +20,8 @@
+ #include <asm/memory.h>
+ #include <asm/pgtable.h>
+ #include <asm/sysreg.h>
++#include <asm/traps.h>
++#include <asm/fpsimd.h>
+ 
+ struct cstar_regs __section(".mmuoff.data.write") __cstar_regs;
+ phys_addr_t cstar_root_pa;
+@@ -227,3 +233,96 @@ static int __init cstar_verify_late(void)
+ 	return 0;
+ }
+ late_initcall(cstar_verify_late);
++
++/*
++ * FP for user space.
++ *
++ * cstar_cpacr_gate() (cstar-gate.S) is the only CPACR_EL1 access in the
++ * kernel.  It is issued lazily, from the EL0 FP/SIMD trap, and only while
++ * TTBR1, TCR and the low half of SCTLR still hold the inherited values: the
++ * monitor compares them on some handshakes and a mismatch cannot be recovered.
++ */
++asmlinkage void cstar_cpacr_gate(u64 xnu_vbar);
++
++static atomic_long_t cstar_handshakes;
++static DEFINE_PER_CPU(unsigned long, cstar_trap_pc);
++static DEFINE_PER_CPU(u64, cstar_trap_since);
++static DEFINE_PER_CPU(unsigned int, cstar_trap_repeats);
++
++static bool cstar_handshake(void)
++{
++	u64 ttbr1, tcr, sctlr;
++	long n;
++
++	if (cstar_state != CSTAR_OK)
++		return false;
++
++	ttbr1 = read_sysreg(ttbr1_el1);
++	tcr = read_sysreg(tcr_el1);
++	sctlr = read_sysreg(sctlr_el1);
++	if (ttbr1 != __cstar_regs.ttbr1 || tcr != __cstar_regs.tcr ||
++	    (u32)sctlr != (u32)__cstar_regs.sctlr) {
++		cstar_state = CSTAR_BROKEN;
++		pr_warn("CSTAR BROKEN before handshake: TTBR1=%016llx TCR=%016llx SCTLR=%016llx\n",
++			ttbr1, tcr, sctlr);
++		return false;
++	}
++
++	if (!atomic_long_read(&cstar_handshakes))
++		pr_warn("CSTAR first handshake: entering gate (cpu%d, %s[%d])\n",
++			raw_smp_processor_id(), current->comm, task_pid_nr(current));
++
++	cstar_cpacr_gate(cstar_xnu_vbar);
++
++	n = atomic_long_inc_return(&cstar_handshakes);
++	if (n == 1 || n == 10 || n == 100 || n == 1000 || !(n % 2000))
++		pr_warn("CSTAR handshake %ld accepted (cpu%d, %s[%d])\n", n,
++			raw_smp_processor_id(), current->comm, task_pid_nr(current));
++	return true;
++}
++
++void cstar_fp_trap(struct pt_regs *regs)
++{
++	unsigned long pc = instruction_pointer(regs);
++	bool stuck = false, ok;
++	u64 now;
++
++	/*
++	 * The monitor uses the SIMD registers in its checks and does not
++	 * preserve them (the original OS saves the user FP state on every
++	 * kernel entry).  Put the live user state in memory first; it is
++	 * reloaded on the way back to user space.
++	 *
++	 * The save, the invalidation of this CPU's register ownership and the
++	 * handshake must not be separated by a task switch: a task that ran in
++	 * between would stay recorded as the owner of registers the handshake
++	 * then changes, and would be resumed without a reload.
++	 */
++	preempt_disable();
++	fpsimd_save_and_flush_cpu_state();
++	ok = cstar_handshake();
++	preempt_enable();
++
++	if (!ok) {
++		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
++		return;
++	}
++
++	/* 64 traps at one PC within 2 ms: the handshake is not taking effect. */
++	preempt_disable();
++	now = sched_clock();
++	if (__this_cpu_read(cstar_trap_pc) != pc ||
++	    now - __this_cpu_read(cstar_trap_since) > 2 * NSEC_PER_MSEC) {
++		__this_cpu_write(cstar_trap_pc, pc);
++		__this_cpu_write(cstar_trap_since, now);
++		__this_cpu_write(cstar_trap_repeats, 0);
++	} else if (__this_cpu_inc_return(cstar_trap_repeats) >= 64) {
++		stuck = true;
++	}
++	preempt_enable();
++
++	if (stuck) {
++		pr_warn_once("CSTAR: FP trap repeats at %016lx after handshake; sending SIGILL\n", pc);
++		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
++	}
++}
+-- 
+2.49.0
+

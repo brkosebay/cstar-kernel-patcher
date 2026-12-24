@@ -1,0 +1,1135 @@
+From baec58e9e4975ec6494d2c446755b513f2aaeca8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 21:20:09 +0100
+Subject: [PATCH 01/11] arm64: Add ARM64_CSTAR to run inside an inherited TTBR1
+ root
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An Apple A9 that is running iOS has a monitor at EL3 that stays resident
+after iOS is stopped. It snapshots TTBR1_EL1 on every interrupt it sees,
+compares TTBR1_EL1, TCR_EL1 and the low half of SCTLR_EL1 with the values
+iOS left, walks the tables below the TTBR1 root, and traps every read or
+write of CPACR_EL1. A kernel started from iOS without a reset therefore
+cannot install its own kernel root table, cannot change the translation
+controls, and must not touch CPACR_EL1.
+
+CONFIG_ARM64_CSTAR ("C*") builds such a kernel. It is a separate image:
+it cannot cold-boot, because it expects the previous OS's root.
+
+  - 16K pages with a 39-bit VA and three levels, which is the regime the
+    inherited TCR_EL1 describes. ARM64_VA_BITS_39 becomes selectable with
+    16K pages and PGTABLE_LEVELS gets the matching default.
+  - head.S records TTBR1_EL1, TCR_EL1 and SCTLR_EL1 before anything else.
+    __cpu_setup and __enable_mmu use the recorded values, and write a
+    register only when it does not already hold that value. cpu_do_resume
+    restores TCR and SCTLR from the record.
+  - The early mapper does not build a root in init_pg_dir. It maps the
+    image into the inherited root, whose top-level slots 1, 5 and 6 must
+    be empty (the previous OS uses 0, 4 and 7), and halts otherwise. The
+    root page is added to the initial ID map and aliased at the address of
+    swapper_pg_dir, so swapper_pg_dir users reach the live root.
+    idmap_cpu_replace_ttbr1() and __cpu_replace_ttbr1() become BUGs.
+  - The VA layout moves out of the foreign slots: the linear map starts in
+    slot 1 (memstart_addr is start of DRAM minus one slot), modules and
+    the image start in slot 5, vmemmap, PCI I/O and the fixmap end below
+    slot 7. The ID map is 39 bits wide, so T0SZ never changes and
+    __cpu_set_tcr_t0sz() is empty.
+  - The inherited TCR has A1 = 0 and AS = 0: the ASID goes into TTBR0 and
+    is 8 bits wide. cpu_do_switch_mm() no longer writes TTBR1.
+  - The loader passes the previous OS's memory window and a bitmap of the
+    pages that must survive (its image and every table page reachable
+    from its slots) in /chosen as apple,cstar-*. cstar_init() checks the
+    recorded registers against the loader's copy and the live registers;
+    cstar_reserve_keep() drops memory above the window and reserves the
+    kept pages. INIT_MEMBLOCK_RESERVED_REGIONS grows to 4096 because the
+    reservation happens before the array can be resized.
+  - Leaf entries follow what the monitor's walk accepts: outer shareable
+    like the inherited tables, never a block at PMD level in vmalloc (a
+    table page that was reachable is never freed), and a WARN on a kernel
+    leaf without UXN or with the reserved level-3 type. A late initcall
+    and a debugfs file (cstar_verify) walk the root with the same rules.
+  - update_sctlr_el1() is empty, wait_linear_map_split_to_ptes() returns
+    at once.
+  - CPACR_EL1 is not accessed: cpu_enable_fpsimd() and __cpu_setup leave
+    it alone and cpu_do_suspend/cpu_do_resume neither save nor restore
+    it. A later patch adds the one permitted write.
+
+Without CONFIG_ARM64_CSTAR nothing changes.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/Kconfig                      |   9 +-
+ arch/arm64/include/asm/cstar.h          |  20 +++
+ arch/arm64/include/asm/kernel-pgtable.h |  16 +-
+ arch/arm64/include/asm/memory.h         |  17 +-
+ arch/arm64/include/asm/mmu_context.h    |   5 +
+ arch/arm64/include/asm/pgtable-hwdef.h  |   8 +
+ arch/arm64/include/asm/pgtable.h        |  10 ++
+ arch/arm64/include/asm/vmalloc.h        |   4 +
+ arch/arm64/kernel/fpsimd.c              |   6 +
+ arch/arm64/kernel/head.S                |  23 +++
+ arch/arm64/kernel/pi/map_kernel.c       |  34 ++++
+ arch/arm64/kernel/pi/map_range.c        |   9 +
+ arch/arm64/kernel/process.c             |   4 +
+ arch/arm64/kernel/setup.c               |   6 +
+ arch/arm64/mm/Makefile                  |   1 +
+ arch/arm64/mm/context.c                 |  11 ++
+ arch/arm64/mm/cstar.c                   | 229 ++++++++++++++++++++++++
+ arch/arm64/mm/fault.c                   |  10 +-
+ arch/arm64/mm/init.c                    |  10 ++
+ arch/arm64/mm/mmu.c                     |  37 ++++
+ arch/arm64/mm/proc.S                    |  45 ++++-
+ 21 files changed, 509 insertions(+), 5 deletions(-)
+ create mode 100644 arch/arm64/include/asm/cstar.h
+ create mode 100644 arch/arm64/mm/cstar.c
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 16ae7f87aece..0e9b4f0dc532 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -365,6 +365,7 @@ config FIX_EARLYCON_MEM
+ 
+ config PGTABLE_LEVELS
+ 	int
++	default 3 if ARM64_16K_PAGES && ARM64_VA_BITS_39
+ 	default 2 if ARM64_16K_PAGES && ARM64_VA_BITS_36
+ 	default 2 if ARM64_64K_PAGES && ARM64_VA_BITS_42
+ 	default 3 if ARM64_64K_PAGES && (ARM64_VA_BITS_48 || ARM64_VA_BITS_52)
+@@ -1624,6 +1625,12 @@ config ARM64_64K_PAGES
+ 
+ endchoice
+ 
++config ARM64_CSTAR
++	bool "Linux in the preserved XNU TTBR1 root"
++	depends on ARM64_16K_PAGES
++	help
++	  Use the warm-entry XNU translation regime and reserve its root slots.
++
+ choice
+ 	prompt "Virtual address space size"
+ 	default ARM64_VA_BITS_52
+@@ -1638,7 +1645,7 @@ config ARM64_VA_BITS_36
+ 
+ config ARM64_VA_BITS_39
+ 	bool "39-bit"
+-	depends on PAGE_SIZE_4KB
++	depends on PAGE_SIZE_4KB || (PAGE_SIZE_16KB && ARM64_CSTAR)
+ 
+ config ARM64_VA_BITS_42
+ 	bool "42-bit"
+diff --git a/arch/arm64/include/asm/cstar.h b/arch/arm64/include/asm/cstar.h
+new file mode 100644
+index 000000000000..5a31d06db252
+--- /dev/null
++++ b/arch/arm64/include/asm/cstar.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_ARM64_CSTAR_H
++#define __ASM_ARM64_CSTAR_H
++
++#include <linux/init.h>
++#include <linux/types.h>
++
++struct cstar_regs {
++	u64 ttbr1;
++	u64 tcr;
++	u64 sctlr;
++};
++
++extern struct cstar_regs __cstar_regs;
++extern phys_addr_t cstar_root_pa;
++
++void __init cstar_init(void);
++void __init cstar_reserve_keep(void);
++
++#endif
+diff --git a/arch/arm64/include/asm/kernel-pgtable.h b/arch/arm64/include/asm/kernel-pgtable.h
+index 929b5ac39981..c7446b3a0179 100644
+--- a/arch/arm64/include/asm/kernel-pgtable.h
++++ b/arch/arm64/include/asm/kernel-pgtable.h
+@@ -30,7 +30,11 @@
+ #define SWAPPER_PGTABLE_LEVELS		(CONFIG_PGTABLE_LEVELS - SWAPPER_SKIP_LEVEL)
+ #define INIT_IDMAP_PGTABLE_LEVELS	(IDMAP_LEVELS - SWAPPER_SKIP_LEVEL)
+ 
++#ifdef CONFIG_ARM64_CSTAR
++#define IDMAP_VA_BITS		VA_BITS
++#else
+ #define IDMAP_VA_BITS		48
++#endif
+ #define IDMAP_LEVELS		ARM64_HW_PGTABLE_LEVELS(IDMAP_VA_BITS)
+ #define IDMAP_ROOT_LEVEL	(4 - IDMAP_LEVELS)
+ 
+@@ -67,8 +71,18 @@
+ #define INIT_DIR_SIZE (PAGE_SIZE * (EARLY_PAGES(SWAPPER_PGTABLE_LEVELS, KIMAGE_VADDR, _end, EXTRA_PAGE) \
+ 				    + EARLY_SEGMENT_EXTRA_PAGES))
+ 
++/*
++ * C* adds the inherited TTBR1 root page to the initial ID map; it can be far
++ * from the image.  Reserve a worst-case table at each subordinate level.
++ */
++#ifdef CONFIG_ARM64_CSTAR
++#define CSTAR_ROOT_IDMAP_PAGES		3
++#else
++#define CSTAR_ROOT_IDMAP_PAGES		0
++#endif
+ #define INIT_IDMAP_DIR_PAGES	(EARLY_PAGES(INIT_IDMAP_PGTABLE_LEVELS, KIMAGE_VADDR, _end, 1))
+-#define INIT_IDMAP_DIR_SIZE	((INIT_IDMAP_DIR_PAGES + EARLY_IDMAP_EXTRA_PAGES) * PAGE_SIZE)
++#define INIT_IDMAP_DIR_SIZE	((INIT_IDMAP_DIR_PAGES + EARLY_IDMAP_EXTRA_PAGES + \
++				  CSTAR_ROOT_IDMAP_PAGES) * PAGE_SIZE)
+ 
+ #define INIT_IDMAP_FDT_PAGES	(EARLY_PAGES(INIT_IDMAP_PGTABLE_LEVELS, 0UL, UL(MAX_FDT_SIZE), 1) - 1)
+ #define INIT_IDMAP_FDT_SIZE	((INIT_IDMAP_FDT_PAGES + EARLY_IDMAP_EXTRA_FDT_PAGES) * PAGE_SIZE)
+diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
+index a2b7a33966ff..00094732ecc9 100644
+--- a/arch/arm64/include/asm/memory.h
++++ b/arch/arm64/include/asm/memory.h
+@@ -45,13 +45,26 @@
+ #define PAGE_OFFSET		(_PAGE_OFFSET(VA_BITS))
+ #define KIMAGE_VADDR		(MODULES_END)
+ #define MODULES_END		(MODULES_VADDR + MODULES_VSIZE)
++#ifdef CONFIG_ARM64_CSTAR
++#define MODULES_VADDR		UL(0xffffffd000000000)
++#define CSTAR_VA_END		UL(0xfffffff000000000)
++#else
+ #define MODULES_VADDR		(_PAGE_END(VA_BITS_MIN))
++#endif
+ #define MODULES_VSIZE		(SZ_2G)
+ #define VMEMMAP_START		(VMEMMAP_END - VMEMMAP_SIZE)
++#ifdef CONFIG_ARM64_CSTAR
++#define VMEMMAP_END		(CSTAR_VA_END - SZ_1G)
++#else
+ #define VMEMMAP_END		(-UL(SZ_1G))
++#endif
+ #define PCI_IO_START		(VMEMMAP_END + SZ_8M)
+ #define PCI_IO_END		(PCI_IO_START + PCI_IO_SIZE)
++#ifdef CONFIG_ARM64_CSTAR
++#define FIXADDR_TOP		(CSTAR_VA_END - SZ_8M)
++#else
+ #define FIXADDR_TOP		(-UL(SZ_8M))
++#endif
+ 
+ #if VA_BITS > 48
+ #ifdef CONFIG_ARM64_16K_PAGES
+@@ -435,7 +448,9 @@ void dump_mem_limit(void);
+  * tables (one per CPU), as we are forced to reuse the same memory after kexec
+  * (and thus reserve it persistently with EFI beforehand)
+  */
+-#if defined(CONFIG_EFI) && defined(CONFIG_ARM_GIC_V3_ITS)
++#ifdef CONFIG_ARM64_CSTAR
++# define INIT_MEMBLOCK_RESERVED_REGIONS	4096
++#elif defined(CONFIG_EFI) && defined(CONFIG_ARM_GIC_V3_ITS)
+ # define INIT_MEMBLOCK_RESERVED_REGIONS	(INIT_MEMBLOCK_REGIONS + NR_CPUS + 1)
+ #endif
+ 
+diff --git a/arch/arm64/include/asm/mmu_context.h b/arch/arm64/include/asm/mmu_context.h
+index 803b68758152..e3d887b2eeea 100644
+--- a/arch/arm64/include/asm/mmu_context.h
++++ b/arch/arm64/include/asm/mmu_context.h
+@@ -66,6 +66,10 @@ static inline void cpu_switch_mm(pgd_t *pgd, struct mm_struct *mm)
+  */
+ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	BUILD_BUG_ON(IDMAP_VA_BITS != VA_BITS);
++	(void)t0sz;
++#else
+ 	unsigned long tcr = read_sysreg(tcr_el1);
+ 
+ 	if ((tcr & TCR_EL1_T0SZ_MASK) == t0sz)
+@@ -75,6 +79,7 @@ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
+ 	tcr |= t0sz;
+ 	write_sysreg(tcr, tcr_el1);
+ 	isb();
++#endif
+ }
+ 
+ /*
+diff --git a/arch/arm64/include/asm/pgtable-hwdef.h b/arch/arm64/include/asm/pgtable-hwdef.h
+index 72f31800c703..0cc17f52cb97 100644
+--- a/arch/arm64/include/asm/pgtable-hwdef.h
++++ b/arch/arm64/include/asm/pgtable-hwdef.h
+@@ -143,7 +143,11 @@
+  */
+ #define PMD_SECT_USER		(_AT(pmdval_t, 1) << 6)		/* AP[1] */
+ #define PMD_SECT_RDONLY		(_AT(pmdval_t, 1) << 7)		/* AP[2] */
++#ifdef CONFIG_ARM64_CSTAR
++#define PMD_SECT_S		(_AT(pmdval_t, 2) << 8)
++#else
+ #define PMD_SECT_S		(_AT(pmdval_t, 3) << 8)
++#endif
+ #define PMD_SECT_AF		(_AT(pmdval_t, 1) << 10)
+ #define PMD_SECT_NG		(_AT(pmdval_t, 1) << 11)
+ #define PMD_SECT_CONT		(_AT(pmdval_t, 1) << 52)
+@@ -166,7 +170,11 @@
+ #define PTE_TYPE_PAGE		(_AT(pteval_t, 3) << 0)
+ #define PTE_USER		(_AT(pteval_t, 1) << 6)		/* AP[1] */
+ #define PTE_RDONLY		(_AT(pteval_t, 1) << 7)		/* AP[2] */
++#ifdef CONFIG_ARM64_CSTAR
++#define PTE_SHARED		(_AT(pteval_t, 2) << 8)		/* outer shareable */
++#else
+ #define PTE_SHARED		(_AT(pteval_t, 3) << 8)		/* SH[1:0], inner shareable */
++#endif
+ #define PTE_AF			(_AT(pteval_t, 1) << 10)	/* Access Flag */
+ #define PTE_NG			(_AT(pteval_t, 1) << 11)	/* nG */
+ #define PTE_GP			(_AT(pteval_t, 1) << 50)	/* BTI guarded */
+diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
+index a474c9fb485a..5d25824b0156 100644
+--- a/arch/arm64/include/asm/pgtable.h
++++ b/arch/arm64/include/asm/pgtable.h
+@@ -360,6 +360,11 @@ static inline pte_t pte_clear_uffd(pte_t pte)
+ 
+ static inline void __set_pte_nosync(pte_t *ptep, pte_t pte)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	WARN_ON_ONCE((pte_val(pte) & PTE_TYPE_MASK) == 1);
++	WARN_ON_ONCE(pte_valid(pte) && !(pte_val(pte) & PTE_USER) &&
++		     !(pte_val(pte) & PTE_UXN));
++#endif
+ 	WRITE_ONCE(*ptep, pte);
+ }
+ 
+@@ -782,6 +787,11 @@ static inline bool in_swapper_pgdir(void *addr)
+ 
+ static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	WARN_ON_ONCE(pmd_leaf(pmd) && pmd_valid(pmd) &&
++		     !(pmd_val(pmd) & PTE_USER) &&
++		     !(pmd_val(pmd) & PMD_SECT_UXN));
++#endif
+ #ifdef __PAGETABLE_PMD_FOLDED
+ 	if (in_swapper_pgdir(pmdp)) {
+ 		set_swapper_pgd((pgd_t *)pmdp, __pgd(pmd_val(pmd)));
+diff --git a/arch/arm64/include/asm/vmalloc.h b/arch/arm64/include/asm/vmalloc.h
+index 4ec1acd3c1b3..671b4694d2ea 100644
+--- a/arch/arm64/include/asm/vmalloc.h
++++ b/arch/arm64/include/asm/vmalloc.h
+@@ -15,7 +15,11 @@ static inline bool arch_vmap_pud_supported(pgprot_t prot)
+ #define arch_vmap_pmd_supported arch_vmap_pmd_supported
+ static inline bool arch_vmap_pmd_supported(pgprot_t prot)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	return false;
++#else
+ 	return true;
++#endif
+ }
+ 
+ #define arch_vmap_pte_range_map_size arch_vmap_pte_range_map_size
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index ecfa21615f16..e48231c984b9 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -2080,9 +2080,15 @@ static inline void fpsimd_hotplug_init(void) { }
+ 
+ void cpu_enable_fpsimd(const struct arm64_cpu_capabilities *__always_unused p)
+ {
++#ifndef CONFIG_ARM64_CSTAR
+ 	unsigned long enable = CPACR_EL1_FPEN_EL1EN | CPACR_EL1_FPEN_EL0EN;
+ 	write_sysreg(read_sysreg(CPACR_EL1) | enable, CPACR_EL1);
+ 	isb();
++#endif
++	/*
++	 * C*: the resident monitor owns CPACR_EL1 and traps reads and writes.
++	 * FPEN keeps its inherited value; EL0 FP is enabled by cstar_fp_trap().
++	 */
+ }
+ 
+ /*
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index d6ba3c0af811..2754a9f9ab74 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -132,6 +132,18 @@ SYM_CODE_END(primary_entry)
+ 
+ 	__INIT
+ SYM_CODE_START_LOCAL(record_mmu_state)
++#ifdef CONFIG_ARM64_CSTAR
++	mrs	x10, ttbr1_el1
++	mrs	x11, tcr_el1
++	mrs	x12, sctlr_el1
++	mov	x9, #(SCTLR_ELx_M | SCTLR_ELx_C | SCTLR_ELx_I)
++	orr	x12, x12, x9
++	adr_l	x9, __cstar_regs
++	stp	x10, x11, [x9]
++	str	x12, [x9, #16]
++	dmb	sy
++	dc	ivac, x9
++#endif
+ 	mrs	x19, CurrentEL
+ 	cmp	x19, #CurrentEL_EL2
+ 	mrs	x19, sctlr_el1
+@@ -464,7 +476,18 @@ SYM_FUNC_START(__enable_mmu)
+ 	b.gt    __no_granule_support
+ 	phys_to_ttbr x2, x2
+ 	msr	ttbr0_el1, x2			// load TTBR0
++#ifdef CONFIG_ARM64_CSTAR
++	adr_l	x3, __cstar_regs
++	ldr	x1, [x3]
++	mrs	x3, ttbr1_el1
++	cmp	x1, x3
++	b.eq	1f
++	msr	ttbr1_el1, x1
++	isb
++1:
++#else
+ 	load_ttbr1 x1, x1, x3
++#endif
+ 
+ 	set_sctlr_el1	x0
+ 
+diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
+index f9338257adb7..e062cecdb1ce 100644
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -18,7 +18,9 @@
+ 
+ extern const u8 __eh_frame_start[], __eh_frame_end[];
+ 
++#ifndef CONFIG_ARM64_CSTAR
+ extern void idmap_cpu_replace_ttbr1(phys_addr_t pgdir);
++#endif
+ 
+ static void __init map_segment(pgd_t *pg_dir, phys_addr_t *pgd, u64 va_offset,
+ 			       void *start, void *end, pgprot_t prot,
+@@ -40,7 +42,13 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+ {
+ 	bool enable_scs = IS_ENABLED(CONFIG_UNWIND_PATCH_PAC_INTO_SCS);
+ 	bool twopass = IS_ENABLED(CONFIG_RELOCATABLE);
++#ifdef CONFIG_ARM64_CSTAR
++	phys_addr_t root = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, PAGE_SHIFT);
++	phys_addr_t pgdp = (phys_addr_t)init_pg_dir;
++	pgd_t *init_pg_dir = (pgd_t *)root;
++#else
+ 	phys_addr_t pgdp = (phys_addr_t)init_pg_dir + PAGE_SIZE;
++#endif
+ 	pgprot_t text_prot = PAGE_KERNEL_ROX;
+ 	pgprot_t data_prot = PAGE_KERNEL;
+ 	pgprot_t prot;
+@@ -86,8 +94,19 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+ 		    false, root_level);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, _stext, _etext, prot,
+ 		    !twopass, root_level);
++#ifdef CONFIG_ARM64_CSTAR
++	map_segment(init_pg_dir, &pgdp, va_offset, __start_rodata,
++		    swapper_pg_dir, data_prot, false, root_level);
++	map_range(&pgdp, ((u64)swapper_pg_dir + va_offset) & ~PAGE_OFFSET,
++		  (((u64)swapper_pg_dir + va_offset) & ~PAGE_OFFSET) + PAGE_SIZE, root,
++		  data_prot, root_level, (pte_t *)init_pg_dir, false, 0);
++	map_segment(init_pg_dir, &pgdp, va_offset,
++		    (u8 *)swapper_pg_dir + PAGE_SIZE, __inittext_begin,
++		    data_prot, false, root_level);
++#else
+ 	map_segment(init_pg_dir, &pgdp, va_offset, __start_rodata,
+ 		    __inittext_begin, data_prot, false, root_level);
++#endif
+ 	map_segment(init_pg_dir, &pgdp, va_offset, __inittext_begin,
+ 		    __inittext_end, prot, false, root_level);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, __initdata_begin,
+@@ -96,7 +115,9 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+ 		    true, root_level);
+ 	dsb(ishst);
+ 
++#ifndef CONFIG_ARM64_CSTAR
+ 	idmap_cpu_replace_ttbr1((phys_addr_t)init_pg_dir);
++#endif
+ 
+ 	if (twopass) {
+ 		if (IS_ENABLED(CONFIG_RELOCATABLE))
+@@ -132,10 +153,12 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+ 			    __inittext_end, text_prot, false, root_level);
+ 	}
+ 
++#ifndef CONFIG_ARM64_CSTAR
+ 	/* Copy the root page table to its final location */
+ 	memcpy((void *)swapper_pg_dir + va_offset, init_pg_dir, PAGE_SIZE);
+ 	dsb(ishst);
+ 	idmap_cpu_replace_ttbr1((phys_addr_t)swapper_pg_dir);
++#endif
+ }
+ 
+ static void noinline __section(".idmap.text") set_ttbr0_for_lpa2(phys_addr_t ttbr)
+@@ -285,6 +308,17 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+ 	if (IS_ENABLED(CONFIG_ARM64_LPA2) && va_bits > VA_BITS_MIN)
+ 		remap_idmap_for_lpa2();
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	{
++		pgd_t *root = (pgd_t *)(read_sysreg(ttbr1_el1) &
++					  GENMASK_ULL(47, PAGE_SHIFT));
++
++		/* The tenant slots must be empty; nothing can be reported yet. */
++		if (pgd_val(root[1]) || pgd_val(root[5]) || pgd_val(root[6]))
++			while (true)
++				asm volatile("wfe");
++	}
++#endif
+ 	va_base = KIMAGE_VADDR + kaslr_offset;
+ 	map_kernel(kaslr_offset, va_base - pa_base, root_level);
+ }
+diff --git a/arch/arm64/kernel/pi/map_range.c b/arch/arm64/kernel/pi/map_range.c
+index 761b14893f74..bee0d33cdabe 100644
+--- a/arch/arm64/kernel/pi/map_range.c
++++ b/arch/arm64/kernel/pi/map_range.c
+@@ -105,5 +105,14 @@ asmlinkage phys_addr_t __init create_init_idmap(pgd_t *pg_dir, ptval_t clrmask)
+ 		  (phys_addr_t)__initdata_begin, data_prot, IDMAP_ROOT_LEVEL,
+ 		  (pte_t *)pg_dir, false, 0);
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	/* The inherited root must be reachable before TTBR0 is replaced. */
++	{
++		phys_addr_t root = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, PAGE_SHIFT);
++
++		map_range(&ptep, root, root + PAGE_SIZE, root, data_prot,
++			  IDMAP_ROOT_LEVEL, (pte_t *)pg_dir, false, 0);
++	}
++#endif
+ 	return ptep;
+ }
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index 42b15b0c069f..242acb75c8e4 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -708,6 +708,9 @@ static void permission_overlay_switch(struct task_struct *next)
+  */
+ void update_sctlr_el1(u64 sctlr)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	(void)sctlr;
++#else
+ 	/*
+ 	 * EnIA must not be cleared while in the kernel as this is necessary for
+ 	 * in-kernel PAC. It will be cleared on kernel exit if needed.
+@@ -716,6 +719,7 @@ void update_sctlr_el1(u64 sctlr)
+ 
+ 	/* ISB required for the kernel uaccess routines when setting TCF0. */
+ 	isb();
++#endif
+ }
+ 
+ static inline void debug_switch_state(void)
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index a707deba6ae7..cff02fe6bd6d 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -54,6 +54,9 @@
+ #include <asm/efi.h>
+ #include <asm/xen/hypervisor.h>
+ #include <asm/mmu_context.h>
++#ifdef CONFIG_ARM64_CSTAR
++#include <asm/cstar.h>
++#endif
+ 
+ static int num_standard_resources;
+ static struct resource *standard_resources;
+@@ -290,6 +293,9 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 	early_ioremap_init();
+ 
+ 	setup_machine_fdt(__fdt_pointer);
++#ifdef CONFIG_ARM64_CSTAR
++	cstar_init();
++#endif
+ 
+ 	/*
+ 	 * Initialise the static keys early as they may be enabled by the
+diff --git a/arch/arm64/mm/Makefile b/arch/arm64/mm/Makefile
+index c26489cf96cd..b468826f2fa5 100644
+--- a/arch/arm64/mm/Makefile
++++ b/arch/arm64/mm/Makefile
+@@ -3,6 +3,7 @@ obj-y				:= dma-mapping.o extable.o fault.o init.o \
+ 				   cache.o copypage.o flush.o \
+ 				   ioremap.o mmap.o pgd.o mem_encrypt.o mmu.o \
+ 				   context.o proc.o pageattr.o fixmap.o
++obj-$(CONFIG_ARM64_CSTAR)	+= cstar.o
+ obj-$(CONFIG_ARM64_CONTPTE)	+= contpte.o
+ obj-$(CONFIG_HUGETLB_PAGE)	+= hugetlbpage.o
+ obj-$(CONFIG_PTDUMP)		+= ptdump.o
+diff --git a/arch/arm64/mm/context.c b/arch/arm64/mm/context.c
+index 0f4a28b87469..c64797c131ba 100644
+--- a/arch/arm64/mm/context.c
++++ b/arch/arm64/mm/context.c
+@@ -41,6 +41,9 @@ static unsigned long *pinned_asid_map;
+ /* Get the ASIDBits supported by the current CPU */
+ static u32 get_cpu_asid_bits(void)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	return 8;
++#else
+ 	u32 asid;
+ 	int fld = cpuid_feature_extract_unsigned_field(read_cpuid(ID_AA64MMFR0_EL1),
+ 						ID_AA64MMFR0_EL1_ASIDBITS_SHIFT);
+@@ -58,6 +61,7 @@ static u32 get_cpu_asid_bits(void)
+ 	}
+ 
+ 	return asid;
++#endif
+ }
+ 
+ /* Check if the current cpu's ASIDBits is compatible with asid_bits */
+@@ -348,7 +352,9 @@ asmlinkage void post_ttbr_update_workaround(void)
+ 
+ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
+ {
++#ifndef CONFIG_ARM64_CSTAR
+ 	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
++#endif
+ 	unsigned long asid = ASID(mm);
+ 	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
+ 
+@@ -356,16 +362,21 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
+ 	if (system_supports_cnp() && asid)
+ 		ttbr0 |= TTBRx_EL1_CnP;
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
++#endif
+ 	/* SW PAN needs a copy of the ASID in TTBR0 for entry */
+ 	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
+ 		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+ 
++#ifndef CONFIG_ARM64_CSTAR
+ 	/* Set ASID in TTBR1 since TCR.A1 is set */
+ 	ttbr1 &= ~TTBRx_EL1_ASID_MASK;
+ 	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+ 
+ 	cpu_set_reserved_ttbr0_nosync();
+ 	write_sysreg(ttbr1, ttbr1_el1);
++#endif
+ 	write_sysreg(ttbr0, ttbr0_el1);
+ 	isb();
+ 	post_ttbr_update_workaround();
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+new file mode 100644
+index 000000000000..91d100dd95d1
+--- /dev/null
++++ b/arch/arm64/mm/cstar.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Keep Linux in the empty slots of the inherited XNU TTBR1 root. */
++#include <linux/bitops.h>
++#include <linux/debugfs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/libfdt.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/of_fdt.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <asm/cstar.h>
++#include <asm/early_ioremap.h>
++#include <asm/memory.h>
++#include <asm/pgtable.h>
++#include <asm/sysreg.h>
++
++struct cstar_regs __section(".mmuoff.data.write") __cstar_regs;
++phys_addr_t cstar_root_pa;
++
++enum cstar_state { CSTAR_OK, CSTAR_BROKEN };
++static enum cstar_state cstar_state;
++static phys_addr_t cstar_phys_base, cstar_mem_size;
++static phys_addr_t cstar_keep_pa;
++static size_t cstar_keep_len;
++static u64 cstar_xnu_vbar;
++
++static bool __init cstar_u64_prop(int chosen, const char *name, u64 *out)
++{
++	const fdt64_t *p;
++	int len;
++
++	p = fdt_getprop(initial_boot_params, chosen, name, &len);
++	if (!p || len != sizeof(*p))
++		return false;
++	*out = fdt64_to_cpu(*p);
++	return true;
++}
++
++void __init cstar_init(void)
++{
++	int chosen = fdt_path_offset(initial_boot_params, "/chosen");
++	const fdt64_t *bitmap;
++	int len;
++	u64 fdt_ttbr1 = 0, fdt_tcr = 0, fdt_sctlr = 0;
++	u64 live_ttbr1 = read_sysreg(ttbr1_el1);
++	u64 live_tcr = read_sysreg(tcr_el1);
++	u64 live_sctlr = read_sysreg(sctlr_el1);
++	bool regs_ok, mem_ok, have_ttbr1, have_tcr, have_sctlr, have_vbar;
++
++	cstar_root_pa = __cstar_regs.ttbr1 & GENMASK_ULL(47, PAGE_SHIFT);
++	/* The three control registers are authoritative at Linux entry. */
++	have_ttbr1 = chosen >= 0 &&
++		cstar_u64_prop(chosen, "apple,cstar-ttbr1", &fdt_ttbr1);
++	have_tcr = chosen >= 0 &&
++		cstar_u64_prop(chosen, "apple,cstar-tcr", &fdt_tcr);
++	have_sctlr = chosen >= 0 &&
++		cstar_u64_prop(chosen, "apple,cstar-sctlr", &fdt_sctlr);
++	have_vbar = chosen >= 0 &&
++		cstar_u64_prop(chosen, "apple,cstar-vbar", &cstar_xnu_vbar);
++	regs_ok = (!have_ttbr1 || fdt_ttbr1 == __cstar_regs.ttbr1) &&
++		  (!have_tcr || fdt_tcr == __cstar_regs.tcr) &&
++		  (!have_sctlr || fdt_sctlr == __cstar_regs.sctlr);
++	mem_ok = chosen >= 0 &&
++		cstar_u64_prop(chosen, "apple,cstar-phys-base", &cstar_phys_base) &&
++		cstar_u64_prop(chosen, "apple,cstar-mem-size", &cstar_mem_size);
++	bitmap = chosen >= 0 ? fdt_getprop(initial_boot_params, chosen,
++						 "apple,cstar-keep-bitmap", &len) : NULL;
++	if (!bitmap || len != 2 * sizeof(*bitmap))
++		mem_ok = false;
++	else {
++		cstar_keep_pa = fdt64_to_cpu(bitmap[0]);
++		cstar_keep_len = fdt64_to_cpu(bitmap[1]);
++	}
++
++	pr_warn("CSTAR live TTBR1=%016llx TCR=%016llx SCTLR=%016llx captured=%016llx/%016llx/%016llx FDT=%016llx/%016llx/%016llx\n",
++		live_ttbr1, live_tcr, live_sctlr, __cstar_regs.ttbr1,
++		__cstar_regs.tcr, __cstar_regs.sctlr,
++		fdt_ttbr1, fdt_tcr, fdt_sctlr);
++	if (!regs_ok || live_ttbr1 != __cstar_regs.ttbr1 ||
++	    live_tcr != __cstar_regs.tcr || live_sctlr != __cstar_regs.sctlr) {
++		cstar_state = CSTAR_BROKEN;
++		pr_warn("CSTAR BROKEN: inherited register mismatch\n");
++	}
++
++	/* The XNU VBAR was overwritten by m1n1 before Linux entry. */
++	if (!have_vbar || !IS_ALIGNED(cstar_xnu_vbar, SZ_2K)) {
++		cstar_state = CSTAR_BROKEN;
++		pr_warn("CSTAR BROKEN: missing or unaligned XNU VBAR\n");
++	}
++	if (!mem_ok || cstar_mem_size < PAGE_SIZE ||
++	    cstar_mem_size > ULLONG_MAX - cstar_phys_base ||
++	    cstar_keep_len < DIV_ROUND_UP(DIV_ROUND_UP(cstar_mem_size, PAGE_SIZE), 8) ||
++	    cstar_keep_len > PAGE_ALIGN(DIV_ROUND_UP(DIV_ROUND_UP(cstar_mem_size, PAGE_SIZE), 8)) ||
++	    cstar_keep_pa < cstar_phys_base ||
++	    cstar_keep_pa > cstar_phys_base + cstar_mem_size ||
++	    cstar_keep_len > cstar_phys_base + cstar_mem_size - cstar_keep_pa ||
++	    cstar_root_pa < cstar_phys_base ||
++	    cstar_root_pa > cstar_phys_base + cstar_mem_size - PAGE_SIZE)
++		panic("CSTAR: loader memory window or keep bitmap missing/invalid");
++}
++
++void __init cstar_reserve_keep(void)
++{
++	const u8 *bits;
++	unsigned long pages = DIV_ROUND_UP(cstar_mem_size, PAGE_SIZE);
++	unsigned long i, first = 0, runs = 0, count = 0;
++	bool in_run = false;
++
++	memblock_remove(cstar_phys_base + cstar_mem_size, ULLONG_MAX);
++	bits = early_memremap(cstar_keep_pa, cstar_keep_len);
++	if (!bits)
++		panic("CSTAR: keep bitmap cannot be mapped");
++	if (!(bits[(cstar_root_pa - cstar_phys_base) >> (PAGE_SHIFT + 3)] &
++	      BIT(((cstar_root_pa - cstar_phys_base) >> PAGE_SHIFT) & 7)))
++		panic("CSTAR: XNU root missing from keep bitmap");
++	for (i = 0; i <= pages; i++) {
++		bool keep = i < pages && (bits[i >> 3] & BIT(i & 7));
++
++		if (keep && !in_run) {
++			first = i;
++			in_run = true;
++		} else if (!keep && in_run) {
++			if (memblock_reserve(cstar_phys_base + (first << PAGE_SHIFT),
++					     (i - first) << PAGE_SHIFT))
++				panic("CSTAR: cannot reserve inherited page-table run");
++			runs++;
++			count += i - first;
++			in_run = false;
++		}
++	}
++	early_memunmap((void *)bits, cstar_keep_len);
++	memblock_reserve(cstar_keep_pa & PAGE_MASK,
++			 PAGE_ALIGN(cstar_keep_pa + cstar_keep_len) -
++			 (cstar_keep_pa & PAGE_MASK));
++	pr_warn("CSTAR keep: %lu runs, %lu KiB reserved\n",
++		runs, count << (PAGE_SHIFT - 10));
++}
++
++static bool cstar_pa_in_window(phys_addr_t pa)
++{
++	return pa >= cstar_phys_base &&
++	       pa <= cstar_phys_base + cstar_mem_size - PAGE_SIZE;
++}
++
++static void cstar_report(struct seq_file *m, const char *what,
++			 phys_addr_t pa, u64 value)
++{
++	if (m)
++		seq_printf(m, "CSTAR %s PA=%pa entry=%016llx\n", what, &pa, value);
++	else
++		pr_warn("CSTAR %s PA=%pa entry=%016llx\n", what, &pa, value);
++}
++
++static unsigned long cstar_walk(struct seq_file *m, phys_addr_t pa, int level)
++{
++	const u64 *table;
++	unsigned long errors = 0;
++	unsigned int i;
++
++	if (!cstar_pa_in_window(pa) || !pfn_valid(PHYS_PFN(pa))) {
++		cstar_report(m, "table outside window", pa, 0);
++		return 1;
++	}
++	if (!memblock_is_region_reserved(pa, PAGE_SIZE) &&
++	    !PageTable(pfn_to_page(PHYS_PFN(pa)))) {
++		cstar_report(m, "table page not reserved/typed", pa, 0);
++		errors++;
++	}
++	table = __va(pa);
++	for (i = 0; i < (level == 1 ? PTRS_PER_PGD : PTRS_PER_PTE); i++) {
++		u64 entry = READ_ONCE(table[i]);
++		phys_addr_t target = entry & GENMASK_ULL(47, PAGE_SHIFT);
++		u64 type = entry & 3;
++
++		if (!entry || !(entry & 1))
++			continue;
++		if (level == 3 && type == 1) {
++			cstar_report(m, "L3 reserved descriptor", pa, entry);
++			errors++;
++			continue;
++		}
++		if (level < 3 && type == 3) {
++			errors += cstar_walk(m, target, level + 1);
++			continue;
++		}
++		if (level == 1 || !(entry & PTE_UXN)) {
++			cstar_report(m, level == 1 ? "L1 block" : "leaf without UXN",
++				     pa, entry);
++			errors++;
++		}
++	}
++	return errors;
++}
++
++static int cstar_verify_show(struct seq_file *m, void *unused)
++{
++	unsigned long errors = cstar_walk(m, cstar_root_pa, 1);
++
++	if (m)
++		seq_printf(m, "CSTAR verify: %lu errors\n", errors);
++	else
++		pr_warn("CSTAR verify: %lu errors\n", errors);
++	return 0;
++}
++
++static int cstar_verify_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, cstar_verify_show, NULL);
++}
++
++static const struct file_operations cstar_verify_fops = {
++	.owner = THIS_MODULE,
++	.open = cstar_verify_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int __init cstar_verify_late(void)
++{
++	cstar_verify_show(NULL, NULL);
++	debugfs_create_file("cstar_verify", 0400, NULL, NULL,
++			    &cstar_verify_fops);
++	return 0;
++}
++late_initcall(cstar_verify_late);
+diff --git a/arch/arm64/mm/fault.c b/arch/arm64/mm/fault.c
+index b22736853fcd..4c2530cb90a6 100644
+--- a/arch/arm64/mm/fault.c
++++ b/arch/arm64/mm/fault.c
+@@ -31,6 +31,9 @@
+ 
+ #include <asm/acpi.h>
+ #include <asm/bug.h>
++#ifdef CONFIG_ARM64_CSTAR
++#include <asm/cstar.h>
++#endif
+ #include <asm/cmpxchg.h>
+ #include <asm/cpufeature.h>
+ #include <asm/efi.h>
+@@ -120,8 +123,13 @@ static void mem_abort_decode(unsigned long esr)
+ static inline unsigned long mm_to_pgd_phys(struct mm_struct *mm)
+ {
+ 	/* Either init_pg_dir or swapper_pg_dir */
+-	if (mm == &init_mm)
++	if (mm == &init_mm) {
++#ifdef CONFIG_ARM64_CSTAR
++		return cstar_root_pa;
++#else
+ 		return __pa_symbol(mm->pgd);
++#endif
++	}
+ 
+ 	return (unsigned long)virt_to_phys(mm->pgd);
+ }
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+index 4e7682dfe366..f411204a0f98 100644
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -50,6 +50,9 @@
+ #include <linux/sizes.h>
+ #include <asm/tlb.h>
+ #include <asm/alternative.h>
++#ifdef CONFIG_ARM64_CSTAR
++#include <asm/cstar.h>
++#endif
+ #include <asm/xen/swiotlb-xen.h>
+ 
+ /*
+@@ -212,14 +215,21 @@ void __init arm64_memblock_init(void)
+ 		linear_region_size = min_t(u64, linear_region_size, BIT(51));
+ 	}
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	cstar_reserve_keep();
++#endif
+ 	/* Remove memory above our supported physical address size */
+ 	memblock_remove(1ULL << PHYS_MASK_SHIFT, ULLONG_MAX);
+ 
+ 	/*
+ 	 * Select a suitable value for the base of physical memory.
+ 	 */
++#ifdef CONFIG_ARM64_CSTAR
++	memstart_addr = (s64)memblock_start_of_DRAM() - BIT_ULL(36);
++#else
+ 	memstart_addr = round_down(memblock_start_of_DRAM(),
+ 				   ARM64_MEMSTART_ALIGN);
++#endif
+ 
+ 	if ((memblock_end_of_DRAM() - memstart_addr) > linear_region_size)
+ 		pr_warn("Memory doesn't fit in the linear mapping, VA_BITS too small\n");
+diff --git a/arch/arm64/mm/mmu.c b/arch/arm64/mm/mmu.c
+index 19459a4a870a..da5eb205f69b 100644
+--- a/arch/arm64/mm/mmu.c
++++ b/arch/arm64/mm/mmu.c
+@@ -45,6 +45,9 @@
+ #include <asm/tlbflush.h>
+ #include <asm/pgalloc.h>
+ #include <asm/kfence.h>
++#ifdef CONFIG_ARM64_CSTAR
++#include <asm/cstar.h>
++#endif
+ 
+ #define NO_BLOCK_MAPPINGS	BIT(0)
+ #define NO_CONT_MAPPINGS	BIT(1)
+@@ -69,6 +72,12 @@ static DEFINE_MUTEX(fixmap_lock);
+ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
+ {
+ 	pgd_t *fixmap_pgdp;
++#ifdef CONFIG_ARM64_CSTAR
++	unsigned int slot = pgdp - swapper_pg_dir;
++
++	if (WARN_ON_ONCE(slot == 0 || slot == 4 || slot == 7))
++		return;
++#endif
+ 
+ 	/*
+ 	 * Don't bother with the fixmap if swapper_pg_dir is still mapped
+@@ -82,7 +91,11 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
+ 	}
+ 
+ 	spin_lock(&swapper_pgdir_lock);
++#ifdef CONFIG_ARM64_CSTAR
++	fixmap_pgdp = pgd_set_fixmap(cstar_root_pa + offset_in_page(pgdp));
++#else
+ 	fixmap_pgdp = pgd_set_fixmap(__pa_symbol(pgdp));
++#endif
+ 	WRITE_ONCE(*fixmap_pgdp, pgd);
+ 	/*
+ 	 * We need dsb(ishst) here to ensure the page-table-walker sees
+@@ -1253,16 +1266,36 @@ static void __init map_mem(void)
+ 
+ void mark_rodata_ro(void)
+ {
++#ifndef CONFIG_ARM64_CSTAR
+ 	unsigned long section_size;
++#endif
+ 
+ 	/*
+ 	 * mark .rodata as read only. Use __init_begin rather than __end_rodata
+ 	 * to cover NOTES and EXCEPTION_TABLE.
+ 	 */
++#ifndef CONFIG_ARM64_CSTAR
+ 	section_size = (unsigned long)__init_begin - (unsigned long)__start_rodata;
++#endif
+ 	WRITE_ONCE(rodata_is_rw, false);
++#ifdef CONFIG_ARM64_CSTAR
++	update_mapping_prot(__pa_symbol(__start_rodata),
++			    (unsigned long)__start_rodata,
++			    (unsigned long)swapper_pg_dir - (unsigned long)__start_rodata,
++			    PAGE_KERNEL_RO);
++	update_mapping_prot(cstar_root_pa, (unsigned long)swapper_pg_dir,
++			    PAGE_SIZE, PAGE_KERNEL_RO);
++	/* Empty when swapper_pg_dir is the last page before __init_begin. */
++	if ((u8 *)swapper_pg_dir + PAGE_SIZE < (u8 *)__init_begin)
++		update_mapping_prot(__pa_symbol((u8 *)swapper_pg_dir + PAGE_SIZE),
++				    (unsigned long)swapper_pg_dir + PAGE_SIZE,
++				    (unsigned long)__init_begin -
++				    (unsigned long)swapper_pg_dir - PAGE_SIZE,
++				    PAGE_KERNEL_RO);
++#else
+ 	update_mapping_prot(__pa_symbol(__start_rodata), (unsigned long)__start_rodata,
+ 			    section_size, PAGE_KERNEL_RO);
++#endif
+ 	/* mark the range between _text and _stext as read only. */
+ 	update_mapping_prot(__pa_symbol(_text), (unsigned long)_text,
+ 			    (unsigned long)_stext - (unsigned long)_text,
+@@ -2325,6 +2358,9 @@ void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned long addr, pte
+  */
+ void __cpu_replace_ttbr1(pgd_t *pgdp, bool cnp)
+ {
++#ifdef CONFIG_ARM64_CSTAR
++	BUG();
++#else
+ 	typedef void (ttbr_replace_func)(phys_addr_t);
+ 	extern ttbr_replace_func idmap_cpu_replace_ttbr1;
+ 	ttbr_replace_func *replace_phys;
+@@ -2349,6 +2385,7 @@ void __cpu_replace_ttbr1(pgd_t *pgdp, bool cnp)
+ 	local_daif_restore(daif);
+ 
+ 	cpu_uninstall_idmap();
++#endif
+ }
+ 
+ #ifdef CONFIG_ARCH_HAS_PKEYS
+diff --git a/arch/arm64/mm/proc.S b/arch/arm64/mm/proc.S
+index 62e790a2a779..5d590c118d4a 100644
+--- a/arch/arm64/mm/proc.S
++++ b/arch/arm64/mm/proc.S
+@@ -91,7 +91,11 @@ SYM_FUNC_START(cpu_do_suspend)
+ 	mrs	x3, tpidrro_el0
+ 	mrs	x4, contextidr_el1
+ 	mrs	x5, osdlr_el1
++#ifndef CONFIG_ARM64_CSTAR
+ 	mrs	x6, cpacr_el1
++#else
++	mov	x6, xzr
++#endif
+ 	mrs	x7, tcr_el1
+ 	mrs	x8, vbar_el1
+ 	mrs	x9, mdscr_el1
+@@ -153,11 +157,18 @@ SYM_FUNC_START(cpu_do_resume)
+ 	msr	tpidr_el0, x2
+ 	msr	tpidrro_el0, x3
+ 	msr	contextidr_el1, x4
++#ifndef CONFIG_ARM64_CSTAR
+ 	msr	cpacr_el1, x6
++#endif
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	adr_l	x7, __cstar_regs
++	ldr	x8, [x7, #8]
++#else
+ 	/* Don't change t0sz here, mask those bits when restoring */
+ 	mrs	x7, tcr_el1
+ 	bfi	x8, x7, TCR_EL1_T0SZ_SHIFT, TCR_EL1_T0SZ_WIDTH
++#endif
+ 
+ 	msr	tcr_el1, x8
+ 	msr	vbar_el1, x9
+@@ -181,6 +192,10 @@ alternative_if ARM64_HAS_GCS
+ 	msr	REG_GCSCRE0_EL1, x2
+ alternative_else_nop_endif
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	adr_l	x7, __cstar_regs
++	ldr	x12, [x7, #16]
++#endif
+ 	msr	sctlr_el1, x12
+ 	set_this_cpu_offset x13
+ 	msr	sp_el0, x14
+@@ -230,12 +245,15 @@ SYM_FUNC_END(cpu_do_resume)
+  * called by anything else. It can only be executed from a TTBR0 mapping.
+  */
+ SYM_TYPED_FUNC_START(idmap_cpu_replace_ttbr1)
++#ifdef CONFIG_ARM64_CSTAR
++	brk	#0x800			// BUG: TTBR1 is owned by the inherited root
++#else
+ 	__idmap_cpu_set_reserved_ttbr1 x1, x3
+ 
+ 	offset_ttbr1 x0, x3
+ 	msr	ttbr1_el1, x0
+ 	isb
+-
++#endif
+ 	ret
+ SYM_FUNC_END(idmap_cpu_replace_ttbr1)
+ SYM_FUNC_ALIAS(__pi_idmap_cpu_replace_ttbr1, idmap_cpu_replace_ttbr1)
+@@ -476,6 +494,9 @@ SYM_FUNC_END(idmap_kpti_install_ng_mappings)
+ 
+ 	.pushsection ".idmap.text", "a"
+ SYM_TYPED_FUNC_START(wait_linear_map_split_to_ptes)
++#ifdef CONFIG_ARM64_CSTAR
++	ret
++#else
+ 	/* Must be same registers as in idmap_kpti_install_ng_mappings */
+ 	swapper_ttb	.req	x3
+ 	flag_ptr	.req	x4
+@@ -504,6 +525,7 @@ scondary_cpu_wait:
+ 
+ 	.unreq	swapper_ttb
+ 	.unreq	flag_ptr
++#endif
+ SYM_FUNC_END(wait_linear_map_split_to_ptes)
+ 	.popsection
+ 
+@@ -520,7 +542,9 @@ SYM_FUNC_START(__cpu_setup)
+ 	tlbi	vmalle1				// Invalidate local TLB
+ 	dsb	nsh
+ 
++#ifndef CONFIG_ARM64_CSTAR
+ 	msr	cpacr_el1, xzr			// Reset cpacr_el1
++#endif
+ 	mov	x1, MDSCR_EL1_TDCC		// Reset mdscr_el1 and disable
+ 	msr	mdscr_el1, x1			// access to the DCC from EL0
+ 	reset_pmuserenr_el0 x1			// Disable PMU access from EL0
+@@ -534,6 +558,7 @@ SYM_FUNC_START(__cpu_setup)
+ 	tcr	.req	x16
+ 	tcr2	.req	x15
+ 	mov_q	mair, MAIR_EL1_SET
++#ifndef CONFIG_ARM64_CSTAR
+ 	mov_q	tcr, TCR_T0SZ(IDMAP_VA_BITS) | TCR_T1SZ(VA_BITS_MIN) | TCR_CACHE_FLAGS | \
+ 		     TCR_SHARED | TCR_TG_FLAGS | TCR_KASLR_FLAGS | TCR_EL1_AS | \
+ 		     TCR_EL1_TBI0 | TCR_EL1_A1 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
+@@ -572,9 +597,21 @@ alternative_else_nop_endif
+ #endif /* CONFIG_ARM64_HAFT */
+ 1:
+ #endif	/* CONFIG_ARM64_HW_AFDBM */
++#endif
+ 	msr	mair_el1, mair
++#ifdef CONFIG_ARM64_CSTAR
++	adr_l	x9, __cstar_regs
++	ldr	tcr, [x9, #8]
++	mrs	x9, tcr_el1
++	cmp	tcr, x9
++	b.eq	.Lcstar_tcr_ok
++	msr	tcr_el1, tcr
++.Lcstar_tcr_ok:
++#else
+ 	msr	tcr_el1, tcr
++#endif
+ 
++#ifndef CONFIG_ARM64_CSTAR
+ 	mrs_s	x1, SYS_ID_AA64MMFR3_EL1
+ 	ubfx	x1, x1, #ID_AA64MMFR3_EL1_S1PIE_SHIFT, #4
+ 	cbz	x1, .Lskip_indirection
+@@ -597,7 +634,13 @@ alternative_else_nop_endif
+ 	/*
+ 	 * Prepare SCTLR
+ 	 */
++#endif
++#ifdef CONFIG_ARM64_CSTAR
++	adr_l	x9, __cstar_regs
++	ldr	x0, [x9, #16]
++#else
+ 	mov_q	x0, INIT_SCTLR_EL1_MMU_ON
++#endif
+ 	ret					// return to head.S
+ 
+ 	.unreq	mair
+-- 
+2.49.0
+

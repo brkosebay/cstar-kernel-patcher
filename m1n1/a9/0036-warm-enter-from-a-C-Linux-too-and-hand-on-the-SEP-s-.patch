@@ -1,0 +1,708 @@
+From e43e9d21b8b12e185586c3a3e0460d14683c4c12 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:19:54 +0200
+Subject: [PATCH 36/36] warm: enter from a C* Linux too, and hand on the SEP's
+ buffers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A restart from Linux can use the entry from iOS: Linux copies a fresh body
+into place, parks CPU1 at the loader's mailbox and enters _start with the
+inherited registers. m1n1 then puts the hardware back and boots from disk
+as after iOS. For that:
+
+- The page tables of the kernel that just ran are emptied and kept out of
+  use for ever, because the monitor remembers the table it was walking.
+- XNU's boot_args page is kept. The loader confirms the memory window with
+  it, and Linux could reuse the page.
+- The next kernel is told where m1n1 is and how to enter it.
+
+sepOS keeps running across both kinds of start and keeps the first buffer
+addresses it was given. Read them, and the shared memory, out of XNU at
+the entry from iOS, keep the pages and pass them on. This has to happen
+here: iOS sets up one endpoint only while it shuts down. A record above
+Linux's memory carries them over a restart from Linux. If anything does
+not check out, nothing is passed on and Linux leaves the SEP alone.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ Makefile           |   2 +-
+ src/cstar_loader.c |  18 ++++-
+ src/cstar_plan.c   | 192 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/cstar_plan.h   |  32 +++++++-
+ src/kboot.c        |   4 +-
+ src/main.c         |   6 ++
+ src/smp.c          |   7 ++
+ src/warm_linux.c   | 173 ++++++++++++++++++++++++++++++++++++++++
+ src/warm_linux.h   |  64 +++++++++++++++
+ 9 files changed, 490 insertions(+), 8 deletions(-)
+ create mode 100644 src/warm_linux.c
+ create mode 100644 src/warm_linux.h
+
+diff --git a/Makefile b/Makefile
+index cdadf75..75af87f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -220,7 +220,7 @@ FP_OBJECTS := \
+ MONITOR_OBJS := build/monitor_stub.o
+ 
+ ifeq ($(WARM_ENTRY),1)
+-OBJECTS += warm_quiesce.o warm_table.o warm_board_j71t.o warm_aop.o cstar_plan.o cstar_loader.o
++OBJECTS += warm_quiesce.o warm_table.o warm_board_j71t.o warm_aop.o cstar_plan.o cstar_loader.o warm_linux.o
+ endif
+ 
+ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
+diff --git a/src/cstar_loader.c b/src/cstar_loader.c
+index 0480248..ede86eb 100644
+--- a/src/cstar_loader.c
++++ b/src/cstar_loader.c
+@@ -14,6 +14,7 @@
+ #include "../build/build_cfg.h"
+ 
+ #include "cstar_loader.h"
++#include "warm_linux.h"
+ #include "cstar_plan.h"
+ #include "cpu_regs.h"
+ #include "kboot.h"
+@@ -116,6 +117,11 @@ static int check_entry(struct state *s)
+     return 0;
+ }
+ 
++static int retain_page(void *cookie, u64 pa)
++{
++    return cstar_keep_page(cookie, pa);
++}
++
+ /* Keep bitmap in m1n1's heap, boot_args confirmation, run limit. */
+ static int build_keep(struct state *s)
+ {
+@@ -130,8 +136,18 @@ static int build_keep(struct state *s)
+     if (s->xnu.root <= s->xnu.image_hi)
+         return fail("TTBR1 root %#lx does not follow the XNU image ending at %#lx\n", s->xnu.root,
+                     s->xnu.image_hi);
+-    if (cstar_confirm_boot_args(e->phys_base, e->mem_size, s->xnu.image_hi, s->xnu.root))
++    u64 boot_args_pa;
++    if (cstar_confirm_boot_args(e->phys_base, e->mem_size, s->xnu.image_hi, s->xnu.root,
++                                &boot_args_pa))
+         return -1;
++    /* Kept, so that the entry after a restart from Linux can confirm the window again. */
++    for (u64 pa = ALIGN_DOWN(boot_args_pa, SZ_16K); pa < boot_args_pa + 40; pa += SZ_16K)
++        if (cstar_keep_page(&s->keep, pa))
++            return fail("XNU boot_args page %#lx cannot be kept\n", pa);
++    if (warm_linux_for_each_page(retain_page, &s->keep))
++        return fail("the tables of the earlier Linux cannot be retained\n");
++    if (warm_sep_retain(&s->keep, e->ttbr1, s->xnu.slide))
++        return fail("the SEP's buffers cannot be kept\n");
+     cstar_keep_stats(&s->keep, &s->keep_pages, &s->runs, &s->largest, &s->largest_at);
+     printf("CSTAR-LDR keep: %lu pages in %u runs; largest free run %#lx at %#lx\n", s->keep_pages,
+            s->runs, s->largest, s->largest_at);
+diff --git a/src/cstar_plan.c b/src/cstar_plan.c
+index ccf2b4e..9e5b479 100644
+--- a/src/cstar_plan.c
++++ b/src/cstar_plan.c
+@@ -64,16 +64,23 @@ bool cstar_keep_inside(const struct cstar_keep *k, u64 pa, u64 len)
+     return k->base <= pa && pa + len >= pa && pa + len <= k->base + k->size;
+ }
+ 
+-static int keep_mark(struct cstar_keep *k, u64 pa, const char *what, const char *name)
++int cstar_keep_page(struct cstar_keep *k, u64 pa)
+ {
+     if ((pa & (PAGE - 1)) || !cstar_keep_inside(k, pa, PAGE))
+-        return fail("%s%s %#lx is not a page inside the DRAM window\n", what, name,
+-                    (unsigned long)pa);
++        return -1;
+     u64 index = (pa - k->base) / PAGE;
+     k->bits[index >> 3] |= 1 << (index & 7);
+     return 0;
+ }
+ 
++static int keep_mark(struct cstar_keep *k, u64 pa, const char *what, const char *name)
++{
++    if (cstar_keep_page(k, pa))
++        return fail("%s%s %#lx is not a page inside the DRAM window\n", what, name,
++                    (unsigned long)pa);
++    return 0;
++}
++
+ bool cstar_keep_test(const struct cstar_keep *k, u64 pa)
+ {
+     u64 index = (pa - k->base) / PAGE;
+@@ -308,7 +315,7 @@ int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct
+ }
+ 
+ /* XNU's own boot_args lie between its image and its root page. */
+-int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi)
++int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi, u64 *found)
+ {
+     struct {
+         u16 rev, ver;
+@@ -334,6 +341,7 @@ int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi)
+                "topOfKernelData %#lx\n",
+                (unsigned long)pa, (unsigned long)ba.phys, (unsigned long)ba.size,
+                (unsigned long)ba.top);
++        *found = pa;
+         return 0;
+     }
+     return fail("XNU boot_args not found in %#lx..%#lx; refusing synthetic window values\n",
+@@ -407,3 +415,179 @@ int cstar_plan_check(const struct cstar_plan *p, enum cstar_region_id id, u64 pa
+                     (unsigned long)len);
+     return 0;
+ }
++
++/* SEP buffers */
++
++/* __PRELINK_DATA of the A9's iOS 16.7 kernels: the endpoint table is in it. */
++#define SEP_SCAN_VA    0xfffffff007a04000ULL
++#define SEP_SCAN_SIZE  0x140000ULL
++#define SEP_SLOTS      CSTAR_SEP_ENDPOINTS
++#define SEP_EP_INDEX   0x60
++#define SEP_EP_MANAGER 0x70
++#define SEP_EP_SEND    0x80
++#define SEP_EP_RECV    0x88
++#define SEP_MAN_STATE  0xd4
++#define SEP_MAN_ROOT   0x120
++#define SEP_BUF_DESC   0x10
++#define SEP_BUF_PA     0x28
++#define SEP_DESC_LEN   0x50
++#define SEP_DESC_VA    0xb8
++
++static bool xnu_ptr(u64 va)
++{
++    return va >= 0xfffffff000000000ULL && va < 0xffffffff00000000ULL && !(va & 7);
++}
++
++/* One aligned word of XNU's memory. */
++static bool xnu_word(const struct walk *w, u64 va, u64 *value)
++{
++    u64 pa;
++
++    if (!xnu_ptr(va) || translate(w, va, &pa) || !cstar_keep_inside(w->k, pa, 8))
++        return false;
++    cstar_read(pa, value, 8);
++    return true;
++}
++
++/* 32 pointers; entry i, if set, names its index i and the one manager. */
++static u64 sep_table_manager(const struct walk *w, const u64 *slot)
++{
++    u64 manager = 0;
++    u32 used = 0;
++
++    for (u32 i = 0; i < SEP_SLOTS; i++) {
++        if (slot[i] && !xnu_ptr(slot[i]))
++            return 0;
++        used += slot[i] != 0;
++    }
++    if (used < 4)
++        return 0;
++    for (u32 i = 0; i < SEP_SLOTS; i++) {
++        u64 index, m;
++
++        if (!slot[i])
++            continue;
++        if (!xnu_word(w, slot[i] + SEP_EP_INDEX, &index) ||
++            !xnu_word(w, slot[i] + SEP_EP_MANAGER, &m) || (index & 0xff) != i || !xnu_ptr(m) ||
++            (manager && manager != m))
++            return 0;
++        manager = m;
++    }
++    return manager;
++}
++
++/* A buffer object: its own physical address has to agree with XNU's page tables. */
++static bool sep_buffer(const struct walk *w, u64 object, u64 max, struct cstar_sep_buf *buf)
++{
++    u64 desc, va;
++
++    if (!xnu_word(w, object + SEP_BUF_PA, &buf->pa) ||
++        !xnu_word(w, object + SEP_BUF_DESC, &desc) ||
++        !xnu_word(w, desc + SEP_DESC_LEN, &buf->len) || !xnu_word(w, desc + SEP_DESC_VA, &va))
++        return false;
++    if (!buf->len || buf->len > max || (buf->len & 0xfff) || (va & 0xfff) ||
++        !cstar_keep_inside(w->k, buf->pa, buf->len))
++        return false;
++    for (u64 off = 0; off < buf->len; off += 0x1000) {
++        u64 pa;
++
++        if (translate(w, va + off, &pa) || pa != buf->pa + off)
++            return false;
++    }
++    return true;
++}
++
++u64 cstar_sep_checksum(const struct cstar_sep *sep)
++{
++    const u64 *word = (const u64 *)sep;
++    u64 sum = CSTAR_SEP_MAGIC;
++
++    for (u64 i = 0; i < __builtin_offsetof(struct cstar_sep, checksum) / 8; i++)
++        sum = ((sum << 7) | (sum >> 57)) ^ word[i];
++    return sum;
++}
++
++int cstar_sep_find(const struct cstar_keep *k, u64 ttbr1, u64 slide, struct cstar_sep *sep)
++{
++    struct walk w = {.k = k};
++    u64 slot[SEP_SLOTS], found[SEP_SLOTS] = {0}, manager = 0, value;
++    u32 tables = 0;
++
++    memcpy(w.slots, cstar_page(ttbr1 & CSTAR_ADDR_MASK), sizeof(w.slots));
++    memset(sep, 0, sizeof(*sep));
++
++    /* A window that moves one word at a time; an unreadable word empties it. */
++    u32 run = 0;
++    for (u64 off = 0; off < SEP_SCAN_SIZE; off += 8) {
++        u64 word;
++
++        if (!xnu_word(&w, SEP_SCAN_VA + slide + off, &word) || (word && !xnu_ptr(word))) {
++            run = 0;
++            continue;
++        }
++        memmove(slot, slot + 1, sizeof(slot) - 8);
++        slot[SEP_SLOTS - 1] = word;
++        if (++run < SEP_SLOTS)
++            continue;
++        u64 m = sep_table_manager(&w, slot);
++        if (!m)
++            continue;
++        tables++;
++        manager = m;
++        memcpy(found, slot, sizeof(found));
++    }
++    if (tables != 1)
++        return fail("%u SEP endpoint tables in XNU, expected one\n", tables);
++
++    if (!xnu_word(&w, manager + (SEP_MAN_STATE & ~7ULL), &value))
++        return fail("the SEP state cannot be read\n");
++    sep->state = value >> 32;
++    if (!xnu_word(&w, manager + SEP_MAN_ROOT, &value) ||
++        !sep_buffer(&w, value, 1ULL << 20, &sep->root))
++        return fail("the SEP's shared memory does not check out\n");
++    printf("CSTAR-LDR SEP state %u, shared memory %#lx+%#lx\n", sep->state,
++           (unsigned long)sep->root.pa, (unsigned long)sep->root.len);
++
++    for (u32 i = 0; i < SEP_SLOTS; i++) {
++        u64 send, recv;
++
++        if (!found[i])
++            continue;
++        if (!xnu_word(&w, found[i] + SEP_EP_SEND, &send) ||
++            !xnu_word(&w, found[i] + SEP_EP_RECV, &recv))
++            return fail("SEP endpoint %#x cannot be read\n", i);
++        if (!send && !recv) {
++            printf("CSTAR-LDR SEP endpoint %#x: no buffers\n", i);
++            continue;
++        }
++        if (!sep_buffer(&w, send, 1ULL << 16, &sep->send[i]) ||
++            !sep_buffer(&w, recv, 1ULL << 16, &sep->recv[i]))
++            return fail("SEP endpoint %#x: a buffer does not check out\n", i);
++        sep->used |= 1u << i;
++        printf("CSTAR-LDR SEP endpoint %#x: send %#lx+%#lx receive %#lx+%#lx\n", i,
++               (unsigned long)sep->send[i].pa, (unsigned long)sep->send[i].len,
++               (unsigned long)sep->recv[i].pa, (unsigned long)sep->recv[i].len);
++    }
++    sep->magic = CSTAR_SEP_MAGIC;
++    sep->checksum = cstar_sep_checksum(sep);
++    return 0;
++}
++
++static int sep_keep_buf(struct cstar_keep *k, const struct cstar_sep_buf *buf)
++{
++    for (u64 pa = buf->pa & ~(PAGE - 1); pa < buf->pa + buf->len; pa += PAGE)
++        if (keep_mark(k, pa, "SEP buffer", ""))
++            return -1;
++    return 0;
++}
++
++int cstar_sep_keep(struct cstar_keep *k, const struct cstar_sep *sep)
++{
++    if (sep_keep_buf(k, &sep->root))
++        return -1;
++    for (u32 i = 0; i < SEP_SLOTS; i++)
++        if ((sep->used & (1u << i)) &&
++            (sep_keep_buf(k, &sep->send[i]) || sep_keep_buf(k, &sep->recv[i])))
++            return -1;
++    return 0;
++}
+diff --git a/src/cstar_plan.h b/src/cstar_plan.h
+index 0ba62b0..0842c20 100644
+--- a/src/cstar_plan.h
++++ b/src/cstar_plan.h
+@@ -97,6 +97,34 @@ extern const char *const cstar_region_name[CSTAR_R_COUNT];
+ const u64 *cstar_page(u64 pa);
+ void cstar_read(u64 pa, void *dst, u64 len);
+ 
++/*
++ * The buffers the previous OS gave the SEP.  sepOS keeps the first address it
++ * gets for each endpoint, so the next kernel has to use these.
++ */
++#define CSTAR_SEP_ENDPOINTS 32
++#define CSTAR_SEP_MAGIC     0x3146554250455343ULL /* CSEPBUF1 */
++
++struct cstar_sep_buf {
++    u64 pa, len;
++};
++
++struct cstar_sep {
++    u64 magic;
++    u32 state; /* AppleSEPManager's own, as the previous OS left it */
++    u32 used;  /* bit per endpoint with buffers */
++    struct cstar_sep_buf root;
++    struct cstar_sep_buf send[CSTAR_SEP_ENDPOINTS], recv[CSTAR_SEP_ENDPOINTS];
++    u64 checksum;
++};
++
++u64 cstar_sep_checksum(const struct cstar_sep *sep);
++/*
++ * Reads them from XNU's own objects.  Only while nothing has reused XNU's
++ * heap: at the entry from it.  All or nothing.
++ */
++int cstar_sep_find(const struct cstar_keep *k, u64 ttbr1, u64 slide, struct cstar_sep *sep);
++int cstar_sep_keep(struct cstar_keep *k, const struct cstar_sep *sep);
++
+ u64 cstar_keep_len(u64 size);
+ int cstar_keep_init(struct cstar_keep *k, u64 base, u64 size, u8 *bits);
+ bool cstar_keep_inside(const struct cstar_keep *k, u64 pa, u64 len);
+@@ -107,7 +135,9 @@ void cstar_keep_stats(const struct cstar_keep *k, u64 *keep_pages, u32 *runs, u6
+ 
+ /* slide == CSTAR_NO_SLIDE: find it (the one slide at which all anchors match). */
+ int cstar_keep_build(struct cstar_keep *k, u64 ttbr1, u64 tcr, u64 slide, struct cstar_xnu *out);
+-int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi);
++int cstar_confirm_boot_args(u64 phys_base, u64 mem_size, u64 lo, u64 hi, u64 *found);
++/* Marks one more page.  Negative: not a page inside the window. */
++int cstar_keep_page(struct cstar_keep *k, u64 pa);
+ 
+ static inline u64 cstar_fdt_max(u64 dtb_len)
+ {
+diff --git a/src/kboot.c b/src/kboot.c
+index 1ce955e..34cab70 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -31,6 +31,7 @@
+ #include "usb.h"
+ #include "utils.h"
+ #include "warm_debug.h"
++#include "warm_linux.h"
+ #include "warm_quiesce.h"
+ #include "heapblock.h"
+ #include "xnuboot.h"
+@@ -3446,7 +3447,8 @@ u64 kboot_cstar_k2_finalize(u64 dt_dst, u64 dt_max, u64 keep_pa, u64 keep_len)
+         fdt_setprop_u64(dst, node, "apple,cstar-vbar", e->vbar) ||
+         fdt_setprop_u64(dst, node, "apple,cstar-phys-base", base) ||
+         fdt_setprop_u64(dst, node, "apple,cstar-mem-size", size) ||
+-        fdt_setprop(dst, node, "apple,cstar-keep-bitmap", keep, sizeof(keep)))
++        fdt_setprop(dst, node, "apple,cstar-keep-bitmap", keep, sizeof(keep)) ||
++        warm_linux_publish(dst, node) || warm_sep_publish(dst, node))
+         return 17;
+ 
+     dt = dst;
+diff --git a/src/main.c b/src/main.c
+index fbe16b1..981a010 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -30,6 +30,9 @@
+ #include "uartproxy.h"
+ #include "usb.h"
+ #include "utils.h"
++#ifdef WARM_ENTRY
++#include "warm_linux.h"
++#endif
+ #include "wdt.h"
+ #include "warm_debug.h"
+ #include "warm_smp.h"
+@@ -679,6 +682,7 @@ void m1n1_main(void)
+     }
+     printf("WARM: inherited TCR_EL1=%#lx MAIR_EL1=%#lx\n", inherited_tcr,
+            inherited_mair);
++    warm_mair_el1 = inherited_mair;
+     mcc_init();
+     size_t marker_size = (size_t)cur_boot_args.video.stride * 64;
+     mmu_init_warm(cur_boot_args.video.base, WARM_DEBUG_FB_BANK_SIZE, marker_size,
+@@ -688,6 +692,8 @@ void m1n1_main(void)
+            warm_smp_cpu1 ? "adopted" : "inactive");
+     warm_debug_stage(WARM_STAGE_MMU_READY, WARM_COLOR_SKY, 64);
+     warm_restore_loader_sites();
++    /* A chain that is not usable stops the boot later, where the keep map is built. */
++    warm_linux_empty_tables(cur_boot_args.phys_base, cur_boot_args.mem_size);
+ 
+     warm_debug_stage(WARM_STAGE_PMGR_BEGIN, WARM_COLOR_PURPLE, 64);
+     if (pmgr_init_warm() < 0) {
+diff --git a/src/smp.c b/src/smp.c
+index a3519b4..204a21a 100644
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -69,6 +69,10 @@ volatile struct warm_smp_config warm_smp_config = {
+ };
+ #endif
+ 
++#ifdef WARM_ENTRY
++u64 warm_canvas_lo, warm_canvas_hi;
++#endif
++
+ extern u8 _vectors_start[0];
+ #ifdef WARM_ENTRY
+ extern u8 _warm_secondary_start[0];
+@@ -256,6 +260,9 @@ bool smp_warm_release_cpu1(void)
+         u32 status = mailbox->status;
+         if (mailbox->status_inverse == ~status) {
+             if (status == WARM_SMP_STATUS_M1N1) {
++                /* The mailbox is in memory the next kernel may use. */
++                warm_canvas_lo = mailbox->canvas_lo;
++                warm_canvas_hi = mailbox->canvas_hi;
+                 printf("WARM SMP: CPU1 adopted into WFE spin table\n");
+                 return true;
+             }
+diff --git a/src/warm_linux.c b/src/warm_linux.c
+new file mode 100644
+index 0000000..7291adf
+--- /dev/null
++++ b/src/warm_linux.c
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "warm_linux.h"
++#include "cpu_regs.h"
++#include "cstar_plan.h"
++#include "memory.h"
++#include "string.h"
++#include "utils.h"
++#include "xnuboot.h"
++
++#include "libfdt/libfdt.h"
++
++#define PAGE           SZ_16K
++#define WARM_CHAIN_MAX 256
++
++/* In the page of the loader's restore record (0x87e15f200, 680 bytes), which m1n1 maps */
++#define WARM_SEP_RECORD_PA 0x87e15f800ULL
++_Static_assert(sizeof(struct cstar_sep) <= 0x800, "the SEP record leaves its page");
++
++/* Found by its magic and filled in by Linux in the body it is about to start. */
++volatile struct warm_linux_config warm_linux_config = {
++    .magic = WARM_LINUX_CONFIG_MAGIC,
++    .list_pa = 0,
++    .list_pa_inverse = ~0ULL,
++};
++
++u64 warm_mair_el1;
++extern u8 _start[0];
++
++static bool warm_linux_checked;
++
++u64 warm_linux_list_head(void)
++{
++    u64 pa = warm_linux_config.list_pa;
++
++    return pa && warm_linux_config.list_pa_inverse == ~pa ? pa : 0;
++}
++
++static bool in_window(u64 pa, u64 base, u64 size)
++{
++    return !(pa & (PAGE - 1)) && pa >= base && pa - base <= size - PAGE;
++}
++
++int warm_linux_empty_tables(u64 base, u64 size)
++{
++    u64 head = warm_linux_list_head();
++    u32 lists = 0, tables = 0;
++
++    if (!head) {
++        printf("WARM: entered from iOS, no tables of an earlier Linux\n");
++        return 0;
++    }
++    for (u64 pa = head; pa; lists++) {
++        const struct warm_linux_list *list = (const void *)pa;
++
++        if (lists == WARM_CHAIN_MAX || !in_window(pa, base, size) ||
++            list->magic != WARM_LINUX_LIST_MAGIC || list->count > WARM_LINUX_LIST_MAX) {
++            printf("WARM: table list %u at %#lx is not usable\n", lists, pa);
++            return -1;
++        }
++        for (u64 i = 0; i < list->count; i++)
++            if (!in_window(list->pa[i], base, size)) {
++                printf("WARM: table %#lx is outside the DRAM window\n", list->pa[i]);
++                return -1;
++            }
++        tables += list->count;
++        pa = list->next;
++    }
++
++    /* Only the newest list: the older ones were emptied by the restart that made them. */
++    const struct warm_linux_list *list = (const void *)head;
++    for (u64 i = 0; i < list->count; i++) {
++        memset64((void *)list->pa[i], 0, PAGE);
++        dc_civac_range((void *)list->pa[i], PAGE);
++    }
++    sysop("dsb sy");
++    warm_linux_checked = true;
++    printf("WARM: entered from Linux, %lu tables emptied; %u tables and %u lists retained\n",
++           list->count, tables, lists);
++    return 0;
++}
++
++int warm_linux_for_each_page(int (*mark)(void *cookie, u64 pa), void *cookie)
++{
++    u64 head = warm_linux_list_head();
++
++    if (!head)
++        return 0;
++    if (!warm_linux_checked)
++        return -1;
++    for (u64 pa = head; pa;) {
++        const struct warm_linux_list *list = (const void *)pa;
++
++        if (mark(cookie, pa))
++            return -1;
++        for (u64 i = 0; i < list->count; i++)
++            if (mark(cookie, list->pa[i]))
++                return -1;
++        pa = list->next;
++    }
++    return 0;
++}
++
++int warm_linux_publish(void *fdt, int chosen)
++{
++    /* Without an adopted CPU1 nothing says how much space m1n1 has. */
++    if (!warm_canvas_hi)
++        return 0;
++
++    fdt64_t info[] = {
++        cpu_to_fdt64((u64)_base),
++        cpu_to_fdt64((u64)_start - (u64)_base),
++        cpu_to_fdt64(boot_args_addr),
++        cpu_to_fdt64(warm_canvas_lo),
++        cpu_to_fdt64(warm_canvas_hi),
++        cpu_to_fdt64(warm_mair_el1),
++    };
++    if (fdt_setprop(fdt, chosen, "apple,cstar-m1n1", info, sizeof(info)) ||
++        fdt_setprop_u64(fdt, chosen, "apple,cstar-tables", warm_linux_list_head()))
++        return -1;
++    return 0;
++}
++
++static struct cstar_sep *const sep_record = (void *)WARM_SEP_RECORD_PA;
++
++static bool sep_record_valid(void)
++{
++    return sep_record->magic == CSTAR_SEP_MAGIC && sep_record->used &&
++           sep_record->checksum == cstar_sep_checksum(sep_record);
++}
++
++int warm_sep_retain(struct cstar_keep *keep, u64 ttbr1, u64 slide)
++{
++    if (!warm_linux_list_head()) {
++        static struct cstar_sep sep;
++
++        if (cstar_sep_find(keep, ttbr1, slide, &sep))
++            memset(&sep, 0, sizeof(sep));
++        memcpy(sep_record, &sep, sizeof(sep));
++        dc_civac_range(sep_record, sizeof(sep));
++        sysop("dsb sy");
++    }
++    if (!sep_record_valid()) {
++        printf("WARM: no usable record of the SEP's buffers, Linux will leave the SEP alone\n");
++        return 0;
++    }
++    return cstar_sep_keep(keep, sep_record);
++}
++
++int warm_sep_publish(void *fdt, int chosen)
++{
++    fdt64_t buffers[CSTAR_SEP_ENDPOINTS * 5];
++    fdt64_t root[2];
++    int n = 0;
++
++    if (!sep_record_valid())
++        return 0;
++    root[0] = cpu_to_fdt64(sep_record->root.pa);
++    root[1] = cpu_to_fdt64(sep_record->root.len);
++    for (u32 i = 0; i < CSTAR_SEP_ENDPOINTS; i++) {
++        if (!(sep_record->used & BIT(i)))
++            continue;
++        buffers[n++] = cpu_to_fdt64(i);
++        buffers[n++] = cpu_to_fdt64(sep_record->send[i].pa);
++        buffers[n++] = cpu_to_fdt64(sep_record->send[i].len);
++        buffers[n++] = cpu_to_fdt64(sep_record->recv[i].pa);
++        buffers[n++] = cpu_to_fdt64(sep_record->recv[i].len);
++    }
++    if (fdt_setprop(fdt, chosen, "apple,cstar-sep-root", root, sizeof(root)) ||
++        fdt_setprop(fdt, chosen, "apple,cstar-sep-buffers", buffers, n * sizeof(*buffers)))
++        return -1;
++    return 0;
++}
+diff --git a/src/warm_linux.h b/src/warm_linux.h
+new file mode 100644
+index 0000000..b5d29a8
+--- /dev/null
++++ b/src/warm_linux.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef WARM_LINUX_H
++#define WARM_LINUX_H
++
++#include "types.h"
++
++/*
++ * Warm entry from a C* Linux instead of iOS.
++ *
++ * Linux copies a fresh m1n1 body over this one, fills in warm_linux_config,
++ * parks CPU1 at the mailbox the iOS loader's pen uses, empties its slots in
++ * the inherited root table and enters _start with the registers of the entry
++ * from iOS.  Everything after that is the same warm entry.
++ *
++ * The monitor remembers the address of the table it was walking.  The table
++ * pages of the old kernel are therefore emptied here and never used again.
++ * Linux lists them in pages that form a chain, one more for each restart; the
++ * list pages are retained with them.
++ */
++#define WARM_LINUX_CONFIG_MAGIC 0x314358554e494c57ULL /* WLINUXC1 */
++#define WARM_LINUX_LIST_MAGIC   0x3154534c42415443ULL /* CTABLST1 */
++#define WARM_LINUX_LIST_MAX     2044
++
++struct warm_linux_config {
++    u64 magic;
++    u64 list_pa;
++    u64 list_pa_inverse;
++};
++
++struct warm_linux_list {
++    u64 magic;
++    u64 next; /* the list of the restart before, 0 at the end */
++    u64 count;
++    u64 reserved;
++    u64 pa[WARM_LINUX_LIST_MAX];
++};
++_Static_assert(sizeof(struct warm_linux_list) == 0x4000, "table list is one 16K page");
++
++/* The space the loader gave m1n1, from the mailbox CPU1 was adopted through; 0 without CPU1. */
++extern u64 warm_canvas_lo, warm_canvas_hi;
++/* MAIR_EL1 at the entry: the warm entry accepts only the previous OS's value. */
++extern u64 warm_mair_el1;
++
++/* The head of the chain, or 0 for an entry from iOS. */
++u64 warm_linux_list_head(void);
++/* Empties the tables of the kernel that just ran.  MMU on.  Negative: the chain is not usable. */
++int warm_linux_empty_tables(u64 phys_base, u64 mem_size);
++/* Calls mark for every page to retain. */
++int warm_linux_for_each_page(int (*mark)(void *cookie, u64 pa), void *cookie);
++/*
++ * The SEP's buffers.  From iOS they are read out of XNU and recorded next to
++ * the loader's restore record, above Linux's memory; from Linux the record is
++ * used.  Marks them in keep.  Without a usable record the next kernel is told
++ * nothing and leaves the SEP alone.
++ */
++struct cstar_keep;
++int warm_sep_retain(struct cstar_keep *keep, u64 ttbr1, u64 slide);
++int warm_sep_publish(void *fdt, int chosen);
++
++/* What the next kernel needs to do the same, in /chosen. */
++int warm_linux_publish(void *fdt, int chosen);
++
++#endif
+-- 
+2.49.0
+

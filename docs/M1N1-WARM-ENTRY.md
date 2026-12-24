@@ -96,8 +96,8 @@ m1n1 steps that already exist:
 |---|---|
 | m1n1: GPIO interrupt modes off | `pin_irq_off` lines |
 | m1n1: voltage sequencer, clock sources, PLL5, PMGR latch | `write32` and `wait32` lines |
-| kernel: CPU idle controls | `percpu write` in m1n1 (written on a branch, not flown); then drop the kernel patch |
-| kernel: cpufreq voltage controller left off | open. Running m1n1's cold CPU frequency setup on the warm path froze before Linux twice and was reverted; the cause is not known. Needs a device test of the kernel's shorter sequence in m1n1 |
+| kernel: CPU idle controls | done: m1n1 sets them from its table, on both cores (24 December); the kernel patch is no longer needed |
+| kernel: cpufreq voltage controller left off | done: m1n1 runs the kernel's shorter sequence (24 December); the kernel patch is no longer needed |
 | kernel: PCIe storage controller reset | probably drop; the clocks were the fix. Else `domain_cycle` |
 | kernel: charger input left suspended | stays in the driver for now. m1n1's I2C code has never run on an A-series chip and cannot address the charger's 16-bit registers. The driver's fix is keyed on the bit itself, so it is already a general fix |
 | m1n1 and kernel: AOP hand-off to a running AOP | `iop_reload`; the kernel then starts it as on a cold boot |

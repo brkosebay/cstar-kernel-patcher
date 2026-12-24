@@ -1,0 +1,170 @@
+From 7e84aaa870d95d76b31500445e55ace9244b411d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:24:49 +0200
+Subject: [PATCH 34/36] warm: j71t: release the CPU voltage controller iOS
+ leaves off
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+iOS leaves the A9's APSC disabled in the cluster's performance state
+request, and the CPUs then stay on a low clock. The kernel carries a
+patch for it. Do its steps here instead: state 2, release APSC, state 7.
+
+They are lines of the board's table, for which the table learns 64-bit
+writes and waits. A write can carry a strobe bit that starts the request
+and is left out of the comparison, so a request for the state the cluster
+is in already is not made.
+
+This is not cpufreq_init(), which stopped before Linux when it ran on the
+warm path (7d9bfd6).
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/warm_board_j71t.c | 30 +++++++++++++++++++++++++++---
+ src/warm_table.c      | 30 ++++++++++++++++++++++++++++++
+ src/warm_table.h      | 13 ++++++++++++-
+ 3 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/src/warm_board_j71t.c b/src/warm_board_j71t.c
+index fcd46a9..0913bc1 100644
+--- a/src/warm_board_j71t.c
++++ b/src/warm_board_j71t.c
+@@ -9,10 +9,18 @@
+  *
+  * Add a line only with its evidence: the cold value, the value the previous OS
+  * leaves, and a flight that shows the kernel needs it.
+- *
+- * No line for the CPU voltage controller (APSC): a body that ran cpufreq_init()
+- * here stopped before Linux (commit adffd51, reverted by 7d9bfd6).
+  */
++
++/* CPU cluster performance state request, and its bits (cpufreq.c, the kernel's apple-soc-cpufreq) */
++#define A9_CPU_PSTATE      0x202220020
++#define A9_PSTATE_BUSY     BIT(31)
++#define A9_PSTATE_SET      BIT(25)
++#define A9_PSTATE_APSC_DIS BIT(22)
++#define A9_PSTATE_APSC_BSY BIT(7)
++#define A9_PSTATE_MASK     (GENMASK(15, 12) | GENMASK(4, 0))
++#define A9_PSTATE(n)       (((n) << 12) | (n))
++#define A9_PSTATE_TIMEOUT  400
++
+ static const struct warm_op j71t_ops[] = {
+     /*
+      * Idle controls, on each core, as init_cpu() leaves them on a cold start:
+@@ -26,6 +34,22 @@ static const struct warm_op j71t_ops[] = {
+     WARM_PERCPU_WRITE(WARM_CPU_CYC_OVRD, CYC_OVRD_WFI_MODE(2),
+                       CYC_OVRD_FIQ_MODE_MASK | CYC_OVRD_IRQ_MODE_MASK | CYC_OVRD_WFI_MODE_MASK |
+                           CYC_OVRD_DISABLE_WFI_RET),
++
++    /*
++     * The CPU voltage controller (APSC).  iOS 16.7.10 and 16.7.16 leave it off,
++     * and the cluster then stays on a low clock (command 0x61402c02).  It is
++     * released in state 2, then state 7 is requested as on a cold start
++     * (0x61007c07).  These are the steps of the kernel's fix, which ran on the
++     * device on 23 November and 23 December 2026.  Not cpufreq_init(): a body
++     * that ran all of it here stopped before Linux (adffd51, reverted by 7d9bfd6).
++     */
++    WARM_WAIT64(A9_CPU_PSTATE, A9_PSTATE_BUSY, 0, A9_PSTATE_TIMEOUT),
++    WARM_WRITE64(A9_CPU_PSTATE, A9_PSTATE(2), A9_PSTATE_MASK, A9_PSTATE_SET),
++    WARM_WAIT64(A9_CPU_PSTATE, A9_PSTATE_BUSY, 0, A9_PSTATE_TIMEOUT),
++    WARM_WRITE64(A9_CPU_PSTATE, 0, A9_PSTATE_APSC_DIS, 0),
++    WARM_WAIT64(A9_CPU_PSTATE, A9_PSTATE_APSC_BSY, 0, A9_PSTATE_TIMEOUT),
++    WARM_WRITE64(A9_CPU_PSTATE, A9_PSTATE(7), A9_PSTATE_MASK, A9_PSTATE_SET),
++    WARM_WAIT64(A9_CPU_PSTATE, A9_PSTATE_BUSY, 0, A9_PSTATE_TIMEOUT),
+ };
+ 
+ const struct warm_board warm_board_j71t = {
+diff --git a/src/warm_table.c b/src/warm_table.c
+index 18ec814..3f8f836 100644
+--- a/src/warm_table.c
++++ b/src/warm_table.c
+@@ -95,6 +95,30 @@ static int warm_wait32(const struct warm_op *op)
+     return 0;
+ }
+ 
++static int warm_write64(const struct warm_op *op)
++{
++    u64 old = read64(op->addr);
++
++    if ((old & op->mask) == op->value) {
++        printf("warm table: %#lx is %#lx, cold already\n", op->addr, old);
++        return 0;
++    }
++    printf("warm table: %#lx is %#lx, writing value %#lx mask %#lx strobe %#lx\n", op->addr, old,
++           op->value, op->mask, op->strobe);
++    write64(op->addr, (old & ~op->mask) | op->value | op->strobe);
++    return 1;
++}
++
++static int warm_wait64(const struct warm_op *op)
++{
++    if (poll64(op->addr, op->mask, op->value, op->timeout_us)) {
++        printf("warm table: %#lx is %#lx, mask %#lx never read %#lx\n", op->addr, read64(op->addr),
++               op->mask, op->value);
++        return -1;
++    }
++    return 0;
++}
++
+ int warm_table_run(void)
+ {
+     const struct warm_board *board = NULL;
+@@ -119,6 +143,12 @@ int warm_table_run(void)
+             case WARM_OP_WAIT32:
+                 ret = warm_wait32(op);
+                 break;
++            case WARM_OP_WRITE64:
++                ret = warm_write64(op);
++                break;
++            case WARM_OP_WAIT64:
++                ret = warm_wait64(op);
++                break;
+             case WARM_OP_PERCPU_WRITE:
+                 ret = warm_percpu_write(op, board->cpus);
+                 break;
+diff --git a/src/warm_table.h b/src/warm_table.h
+index 9b55ab3..21a1cef 100644
+--- a/src/warm_table.h
++++ b/src/warm_table.h
+@@ -16,6 +16,8 @@
+ enum warm_op_kind {
+     WARM_OP_WRITE32,
+     WARM_OP_WAIT32,
++    WARM_OP_WRITE64,
++    WARM_OP_WAIT64,
+     WARM_OP_PERCPU_WRITE,
+ };
+ 
+@@ -27,10 +29,11 @@ enum warm_cpu_reg {
+ 
+ struct warm_op {
+     enum warm_op_kind kind;
+-    u32 timeout_us; /* wait32 only */
++    u32 timeout_us; /* wait32 and wait64 only */
+     u64 addr;       /* physical address, or enum warm_cpu_reg */
+     u64 value;      /* the bits of mask only */
+     u64 mask;
++    u64 strobe; /* write64 only: bits set with the write, not part of the comparison */
+ };
+ 
+ /* Set the bits of mask to value. */
+@@ -39,6 +42,14 @@ struct warm_op {
+ /* Wait until the bits of mask read value.  A time-out ends the table. */
+ #define WARM_WAIT32(reg, msk, val, us)                                                             \
+     {.kind = WARM_OP_WAIT32, .addr = (reg), .value = (val), .mask = (msk), .timeout_us = (us)}
++/*
++ * The same for a 64-bit register.  strobe is the "take this" bit of a request
++ * register: it is written with the value and clears by itself.
++ */
++#define WARM_WRITE64(reg, val, msk, go)                                                            \
++    {.kind = WARM_OP_WRITE64, .addr = (reg), .value = (val), .mask = (msk), .strobe = (go)}
++#define WARM_WAIT64(reg, msk, val, us)                                                             \
++    {.kind = WARM_OP_WAIT64, .addr = (reg), .value = (val), .mask = (msk), .timeout_us = (us)}
+ /* WARM_WRITE32 for a system register, on every core m1n1 holds. */
+ #define WARM_PERCPU_WRITE(reg, val, msk)                                                           \
+     {.kind = WARM_OP_PERCPU_WRITE, .addr = (reg), .value = (val), .mask = (msk)}
+-- 
+2.49.0
+

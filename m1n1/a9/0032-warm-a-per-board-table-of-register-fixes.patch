@@ -1,0 +1,265 @@
+From a9a8d11f5316eabbe37847828973cee428f81332 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:41:53 +0200
+Subject: [PATCH 32/36] warm: a per-board table of register fixes
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+State the previous OS leaves behind is so far undone by code written per
+step. Add a small table walker so that a new fix is a line of data for a
+board: write32, wait32, and a system register write on every core m1n1
+holds. A register that already has its value is not written. It runs as
+the last quiesce step; no board has lines yet.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ Makefile           |   2 +-
+ src/warm_quiesce.c |   3 ++
+ src/warm_table.c   | 132 +++++++++++++++++++++++++++++++++++++++++++++
+ src/warm_table.h   |  59 ++++++++++++++++++++
+ 4 files changed, 195 insertions(+), 1 deletion(-)
+ create mode 100644 src/warm_table.c
+ create mode 100644 src/warm_table.h
+
+diff --git a/Makefile b/Makefile
+index bb9a4f4..939d16b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -220,7 +220,7 @@ FP_OBJECTS := \
+ MONITOR_OBJS := build/monitor_stub.o
+ 
+ ifeq ($(WARM_ENTRY),1)
+-OBJECTS += warm_quiesce.o warm_aop.o cstar_plan.o cstar_loader.o
++OBJECTS += warm_quiesce.o warm_table.o warm_aop.o cstar_plan.o cstar_loader.o
+ endif
+ 
+ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index 59c5527..bde2f96 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -6,6 +6,7 @@
+ #include "soc.h"
+ #include "types.h"
+ #include "utils.h"
++#include "warm_table.h"
+ 
+ /*
+  * GPIO interrupt modes.
+@@ -825,6 +826,8 @@ static const struct warm_quiesce_step steps_s8000[] = {
+     {"GPU PLL5 restored", s8003_gpu_pll_restore},
+     {"Clock sources restored", clk_sources_restore},
+     {"AOP SPI0/INTC normalized", warm_aop_normalize},
++    /* Newer register fixes are lines of a per-board table (warm_board_*.c). */
++    {"Board register table applied", warm_table_run},
+ };
+ 
+ static const struct {
+diff --git a/src/warm_table.c b/src/warm_table.c
+new file mode 100644
+index 0000000..9f84620
+--- /dev/null
++++ b/src/warm_table.c
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "warm_table.h"
++#include "adt.h"
++#include "cpu_regs.h"
++#include "smp.h"
++#include "utils.h"
++
++#define WARM_CPU_TIMEOUT_US 100000
++
++static const struct warm_board *const warm_boards[] = {
++    NULL,
++};
++
++/*
++ * One per-core register: returns what it held, and sets the bits of mask to
++ * value if they differ.  mask 0 only reads.  The adopted core runs this with
++ * its MMU off: keep it a leaf that touches no memory.
++ */
++static u64 warm_cpu_reg(u64 reg, u64 value, u64 mask)
++{
++    u64 old;
++
++    if (reg == WARM_CPU_ACC_CFG) {
++        old = mrs(SYS_IMP_APL_ACC_CFG);
++        if ((old & mask) != value)
++            msr(SYS_IMP_APL_ACC_CFG, (old & ~mask) | value);
++    } else {
++        old = mrs(SYS_IMP_APL_CYC_OVRD);
++        if ((old & mask) != value)
++            msr(SYS_IMP_APL_CYC_OVRD, (old & ~mask) | value);
++    }
++    sysop("isb");
++    return old;
++}
++
++static bool warm_on_cpu(int cpu, u64 reg, u64 value, u64 mask, u64 *old)
++{
++    if (cpu == smp_id()) {
++        *old = warm_cpu_reg(reg, value, mask);
++        return true;
++    }
++    return smp_warm_call(cpu, warm_cpu_reg, reg, value, mask, old, WARM_CPU_TIMEOUT_US);
++}
++
++static int warm_percpu_write(const struct warm_op *op, int cpus)
++{
++    const char *name = op->addr == WARM_CPU_ACC_CFG ? "ACC_CFG" : "CYC_OVRD";
++    int changed = 0;
++
++    for (int cpu = 0; cpu < cpus; cpu++) {
++        u64 old, now;
++
++        if (cpu != smp_id() && !smp_is_alive(cpu)) {
++            printf("warm table: cpu%d %s: core not held by m1n1, not written\n", cpu, name);
++            continue;
++        }
++        if (!warm_on_cpu(cpu, op->addr, op->value, op->mask, &old) ||
++            !warm_on_cpu(cpu, op->addr, 0, 0, &now)) {
++            printf("warm table: cpu%d %s: the core did not answer\n", cpu, name);
++            return -1;
++        }
++        printf("warm table: cpu%d %s %#lx -> %#lx (value %#lx, mask %#lx)%s\n", cpu, name, old,
++               now, op->value, op->mask,
++               (now & op->mask) == op->value ? "" : " (reads back differently)");
++        if (now != old)
++            changed = 1;
++    }
++    return changed;
++}
++
++static int warm_write32(const struct warm_op *op)
++{
++    u32 old = read32(op->addr);
++
++    if ((old & op->mask) == op->value) {
++        printf("warm table: %#lx is %#010x, cold already\n", op->addr, old);
++        return 0;
++    }
++    printf("warm table: %#lx is %#010x, writing value %#lx mask %#lx\n", op->addr, old, op->value,
++           op->mask);
++    mask32(op->addr, op->mask, op->value);
++    printf("warm table: %#lx %#010x -> %#010x\n", op->addr, old, read32(op->addr));
++    return 1;
++}
++
++static int warm_wait32(const struct warm_op *op)
++{
++    if (poll32(op->addr, op->mask, op->value, op->timeout_us)) {
++        printf("warm table: %#lx is %#010x, mask %#lx never read %#lx\n", op->addr,
++               read32(op->addr), op->mask, op->value);
++        return -1;
++    }
++    return 0;
++}
++
++int warm_table_run(void)
++{
++    const struct warm_board *board = NULL;
++
++    for (const struct warm_board *const *b = warm_boards; *b; b++)
++        if (adt_is_compatible(adt, 0, (*b)->compatible))
++            board = *b;
++    if (!board) {
++        printf("warm table: no table for this board\n");
++        return 0;
++    }
++
++    int changed = 0;
++    for (size_t i = 0; i < board->count; i++) {
++        const struct warm_op *op = &board->ops[i];
++        int ret = -1;
++
++        switch (op->kind) {
++            case WARM_OP_WRITE32:
++                ret = warm_write32(op);
++                break;
++            case WARM_OP_WAIT32:
++                ret = warm_wait32(op);
++                break;
++            case WARM_OP_PERCPU_WRITE:
++                ret = warm_percpu_write(op, board->cpus);
++                break;
++        }
++        if (ret < 0) {
++            printf("warm table: line %lu of %lu failed, the rest not run\n", i + 1, board->count);
++            return -1;
++        }
++        changed += ret;
++    }
++    return changed;
++}
+diff --git a/src/warm_table.h b/src/warm_table.h
+new file mode 100644
+index 0000000..e5906a6
+--- /dev/null
++++ b/src/warm_table.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: MIT */
++
++#ifndef WARM_TABLE_H
++#define WARM_TABLE_H
++
++#include "types.h"
++
++/*
++ * Warm entry: register fixes as data.
++ *
++ * A board lists the registers the previous OS leaves different from a start by
++ * iBoot, and the cold value of each.  The lines run in the order written.  A
++ * register that already holds its value is not written.
++ */
++
++enum warm_op_kind {
++    WARM_OP_WRITE32,
++    WARM_OP_WAIT32,
++    WARM_OP_PERCPU_WRITE,
++};
++
++/* The registers a per-core line can name: an instruction encodes its register. */
++enum warm_cpu_reg {
++    WARM_CPU_ACC_CFG,
++    WARM_CPU_CYC_OVRD,
++};
++
++struct warm_op {
++    enum warm_op_kind kind;
++    u32 timeout_us; /* wait32 only */
++    u64 addr;       /* physical address, or enum warm_cpu_reg */
++    u64 value;      /* the bits of mask only */
++    u64 mask;
++};
++
++/* Set the bits of mask to value. */
++#define WARM_WRITE32(reg, val, msk)                                                                \
++    {.kind = WARM_OP_WRITE32, .addr = (reg), .value = (val), .mask = (msk)}
++/* Wait until the bits of mask read value.  A time-out ends the table. */
++#define WARM_WAIT32(reg, msk, val, us)                                                             \
++    {.kind = WARM_OP_WAIT32, .addr = (reg), .value = (val), .mask = (msk), .timeout_us = (us)}
++/* WARM_WRITE32 for a system register, on every core m1n1 holds. */
++#define WARM_PERCPU_WRITE(reg, val, msk)                                                           \
++    {.kind = WARM_OP_PERCPU_WRITE, .addr = (reg), .value = (val), .mask = (msk)}
++
++struct warm_board {
++    const char *compatible; /* of the ADT root node */
++    int cpus;
++    const struct warm_op *ops;
++    size_t count;
++};
++
++/*
++ * Runs the table of the running board.  Returns the number of lines that
++ * changed something, or a negative value if a line could not be completed.
++ */
++int warm_table_run(void);
++
++#endif
+-- 
+2.49.0
+

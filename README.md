@@ -16,7 +16,7 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
 
 | Device | Chip | iOS, access | State |
 |---|---|---|---|
-| iPad 5 (J71t) | A9, 16K pages | 16.7.10 and 16.7.16, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Open: native display, audio untested, suspend |
+| iPad 5 (J71t) | A9, 16K pages | 16.7.10 and 16.7.16, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Native display, sensors, H.264. Suspend passed one short cycle. Open: sound output untested, Touch ID |
 | iPod touch 6 (N102) | A8, 4K pages | 12.5.8, Amethyst | Shell over USB on one core, from RAM, with a computer. Open: storage, second core, install |
 
 - [docs/METHOD.md](docs/METHOD.md): how it works, and the evidence.
@@ -47,9 +47,30 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
   where a hardware lock (KTRR) replaces the monitor. No way was found. The
   full research notes are there for anyone who wants to continue.
 
-The patch series are a record of what ran, exported from our working branches.
-They do not apply to current Orchard main. Bringing them onto the current
-kernel is the first item of the plan.
+## Patching a kernel
+
+`kernel/current/` holds the generic C\* patches for the current Orchard kernel
+(the commit in `BASE.txt`). `tools/cstar.py` puts them on a tree and checks the
+result:
+
+```sh
+tools/cstar.py check  LINUX_TREE --ref origin/main   # do they still apply? changes nothing
+tools/cstar.py apply  LINUX_TREE                     # on a new branch
+tools/cstar.py verify BUILD_DIR                      # options, and the monitor's register rules
+```
+
+Add the C\* fragment to the defconfig of the page size: `orchard_cstar.config`
+with `orchard_apple16k_defconfig` (A9), `orchard_cstar4k.config` with
+`orchard_apple4k_defconfig` (A7 and A8). The 4K kernel ran on the iPod touch 6
+as Linux 7.3; this 7.4 version is built and checked, not yet run. The 4K layout
+is written for the root table of iOS 12: Linux takes slots 1, 2 and 129 to 191
+of 256 and stops at entry when one of them is in use.
+
+How this becomes part of Orchard, so that nobody has to patch, is in
+[docs/ORCHARD-INTEGRATION.md](docs/ORCHARD-INTEGRATION.md).
+
+`kernel/core/` and `kernel/devices/` are the older series as they ran in
+November. They are a record and do not apply to current Orchard main.
 
 ## Rules of this repository
 

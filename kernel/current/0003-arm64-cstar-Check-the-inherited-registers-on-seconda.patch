@@ -1,0 +1,103 @@
+From 5eef4406409ee4ced75326fa290174ff3b9421e1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 21:21:58 +0100
+Subject: [PATCH 03/11] arm64: cstar: Check the inherited registers on
+ secondary CPUs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The monitor keeps one saved copy of TTBR1_EL1, TCR_EL1 and SCTLR_EL1 and
+compares it with the registers of whichever CPU issues a handshake. A
+secondary CPU must therefore run on the same three values as the boot
+CPU before it may ever issue one.
+
+Compare them in secondary_start_kernel(), print the result, and mark the
+kernel state broken on a mismatch so that no CPU issues a handshake any
+more. A secondary's first handshake is its first EL0 FP trap, as on the
+boot CPU; bring-up itself issues none.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/include/asm/cstar.h |  1 +
+ arch/arm64/kernel/smp.c        |  4 ++++
+ arch/arm64/mm/cstar.c          | 25 ++++++++++++++++++++++++-
+ 3 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/include/asm/cstar.h b/arch/arm64/include/asm/cstar.h
+index 57f9b92058c1..356324df0030 100644
+--- a/arch/arm64/include/asm/cstar.h
++++ b/arch/arm64/include/asm/cstar.h
+@@ -19,5 +19,6 @@ void __init cstar_reserve_keep(void);
+ 
+ struct pt_regs;
+ void cstar_fp_trap(struct pt_regs *regs);
++void cstar_secondary_check(void);
+ 
+ #endif
+diff --git a/arch/arm64/kernel/smp.c b/arch/arm64/kernel/smp.c
+index 014b163ce658..4189aed51bb2 100644
+--- a/arch/arm64/kernel/smp.c
++++ b/arch/arm64/kernel/smp.c
+@@ -41,6 +41,7 @@
+ #include <asm/atomic.h>
+ #include <asm/cacheflush.h>
+ #include <asm/cpu.h>
++#include <asm/cstar.h>
+ #include <asm/cputype.h>
+ #include <asm/cpu_ops.h>
+ #include <asm/daifflags.h>
+@@ -201,6 +202,9 @@ asmlinkage notrace void secondary_start_kernel(void)
+ 	const struct cpu_operations *ops;
+ 	unsigned int cpu = smp_processor_id();
+ 
++#ifdef CONFIG_ARM64_CSTAR
++	cstar_secondary_check();
++#endif
+ 	/*
+ 	 * All kernel threads share the same mm context; grab a
+ 	 * reference and switch to it.
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index 08e6c42c6d50..5e228204ee48 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -275,7 +275,8 @@ static bool cstar_handshake(void)
+ 	cstar_cpacr_gate(cstar_xnu_vbar);
+ 
+ 	n = atomic_long_inc_return(&cstar_handshakes);
+-	if (n == 1 || n == 10 || n == 100 || n == 1000 || !(n % 2000))
++	if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 ||
++	    !(n % 50000))
+ 		pr_warn("CSTAR handshake %ld accepted (cpu%d, %s[%d])\n", n,
+ 			raw_smp_processor_id(), current->comm, task_pid_nr(current));
+ 	return true;
+@@ -326,3 +327,25 @@ void cstar_fp_trap(struct pt_regs *regs)
+ 		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
+ 	}
+ }
++
++/*
++ * A secondary CPU must be running on the same inherited TTBR1, TCR
++ * and SCTLR as the boot CPU before it may ever issue a handshake.  Its first
++ * handshake is its first EL0 FP trap, like the boot CPU.
++ */
++void cstar_secondary_check(void)
++{
++	u64 ttbr1 = read_sysreg(ttbr1_el1);
++	u64 tcr = read_sysreg(tcr_el1);
++	u64 sctlr = read_sysreg(sctlr_el1);
++
++	if (ttbr1 != __cstar_regs.ttbr1 || tcr != __cstar_regs.tcr ||
++	    (u32)sctlr != (u32)__cstar_regs.sctlr) {
++		cstar_state = CSTAR_BROKEN;
++		pr_warn("CSTAR BROKEN on cpu%d: TTBR1=%016llx TCR=%016llx SCTLR=%016llx\n",
++			raw_smp_processor_id(), ttbr1, tcr, sctlr);
++		return;
++	}
++	pr_warn("CSTAR cpu%d registers match the inherited values\n",
++		raw_smp_processor_id());
++}
+-- 
+2.49.0
+

@@ -1,0 +1,89 @@
+From 8cc53d17d99356f28ce4d776166a00e3fc0fb0ff Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:41:41 +0200
+Subject: [PATCH 31/36] warm: smp: a cross-call with a deadline for a held core
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The warm entry has a second core that m1n1 adopted from the previous OS
+and on which the on-device boot path makes no cross-call. smp_call4() and
+smp_wait() wait for it without end, so a core that does not answer would
+stop the boot. Add the same call with a deadline, in WARM_ENTRY builds
+only.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/smp.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ src/smp.h |  2 ++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/src/smp.c b/src/smp.c
+index 9b2fe77..a3519b4 100644
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -711,6 +711,47 @@ u64 smp_wait(int cpu)
+     return target->retval;
+ }
+ 
++#ifdef WARM_ENTRY
++/* smp_call4() and smp_wait() with a deadline, for the warm entry: a core that
++ * does not answer must cost the step that asked, not the boot. */
++bool smp_warm_call(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 *ret, u32 timeout_us)
++{
++    if (cpu < 0 || cpu >= MAX_CPUS || cpu == boot_cpu_idx)
++        return false;
++
++    struct spin_table *target = &spin_table[cpu];
++
++    smp_warm_consume(target);
++    u64 flag = target->flag;
++    if (!flag || target->target)
++        return false;
++    target->args[0] = arg0;
++    target->args[1] = arg1;
++    target->args[2] = arg2;
++    target->args[3] = 0;
++    sysop("dmb sy");
++    target->target = (u64)func;
++    sysop("dsb sy");
++    smp_warm_publish(target);
++
++    if (wfe_mode)
++        sysop("sev");
++    else
++        smp_send_ipi(cpu);
++
++    u64 deadline = timeout_calculate(timeout_us);
++    do {
++        smp_warm_consume(target);
++        sysop("dmb sy");
++        if (target->flag != flag && !target->target) {
++            *ret = target->retval;
++            return true;
++        }
++    } while (!timeout_expired(deadline));
++    return false;
++}
++#endif
++
+ void smp_set_wfe_mode(bool new_mode)
+ {
+ #ifdef WARM_ENTRY
+diff --git a/src/smp.h b/src/smp.h
+index d979c6f..8e60675 100644
+--- a/src/smp.h
++++ b/src/smp.h
+@@ -19,6 +19,8 @@ void smp_secondary_entry(void);
+ void smp_secondary_prep_el3(void);
+ void smp_warm_secondary_entry(struct warm_smp_mailbox *mailbox);
+ bool smp_warm_release_cpu1(void);
++/* WARM_ENTRY: run func on a held core and wait at most timeout_us for it. */
++bool smp_warm_call(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 *ret, u32 timeout_us);
+ 
+ void smp_start_secondaries(void);
+ void smp_stop_secondaries(bool deep_sleep);
+-- 
+2.49.0
+

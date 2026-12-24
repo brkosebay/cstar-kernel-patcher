@@ -1,0 +1,220 @@
+From b661279ba2f12445793dc008ad4d715fee347540 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:26:08 +0200
+Subject: [PATCH 35/36] warm: aop: leave the AOP as on a cold start, without a
+ certificate
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The step stopped before the last part of its sequence and gave Linux a
+certificate in /chosen, and a patched AOP driver finished it: 150 ms in
+which the SPI0 channels must stay stopped, then acknowledge and reset the
+AOP's private interrupt controller. Everything else in that patch checks.
+
+Do it here. The AOP's CPU is stopped and its SPI0 source has no running
+channel left, so nothing should raise it again before Linux loads the
+firmware. The driver then needs no patch and starts the AOP as from DFU.
+
+If the step fails, take the AOP out of the device tree: a firmware started
+over running channels crashes in its channel fault handler.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/kboot.c        | 31 +++++++--------------
+ src/warm_aop.c     | 68 ++++++++++++++++++++++++++++++----------------
+ src/warm_quiesce.h |  6 ++--
+ 3 files changed, 56 insertions(+), 49 deletions(-)
+
+diff --git a/src/kboot.c b/src/kboot.c
+index 5b6888d..1ce955e 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -271,17 +271,9 @@ static int dt_set_chosen(void)
+         bail("FDT: /chosen node not found in devtree\n");
+ 
+ #ifdef WARM_ENTRY
+-    /* Fixed-width placeholders survive fdt_pack(); kboot_boot() replaces
+-     * them in place only after the hardware normalization has succeeded. */
+-    /* Failed normalization must remain distinguishable from no handoff. */
+-    if (fdt_setprop_u32(dt, node, "apple,aop-handoff-version", UINT32_MAX) ||
+-        fdt_setprop_u32(dt, node, "apple,aop-handoff-selected", 0) ||
+-        fdt_setprop_u32(dt, node, "apple,aop-handoff-stable", 0))
+-        bail("FDT: couldn't reserve AOP handoff certificate properties\n");
+-
+-    /* J71t: iOS halts with the SPI0 power state off.  The AOP handoff switches
+-     * it on and Linux checks the AOP's SPI0 block again before it starts the
+-     * firmware, so Linux must not switch it off as unused in between. */
++    /* J71t: iOS halts with the SPI0 power state off.  The AOP step switches it
++     * on and leaves the block quiet; the AOP's firmware uses it, so Linux must
++     * not switch it off as unused before that. */
+     if (chip_id == S8003 && board_id == 0x10) {
+         int spi0 = fdt_path_offset(dt, "/soc/power-management@20e000000/power-controller@801b8");
+         if (spi0 < 0 || fdt_setprop(dt, spi0, "apple,always-on", NULL, 0))
+@@ -3483,16 +3475,13 @@ int kboot_boot(void *kernel)
+     printf("WARM: preserve hardware state; skip cold kboot init\n");
+     warm_quiesce();
+ 
+-    u32 aop_selected, aop_stable;
+-    if (warm_aop_get_certificate(&aop_selected, &aop_stable)) {
+-        int chosen = fdt_path_offset(dt, "/chosen");
+-        if (chosen < 0 ||
+-            fdt_setprop_inplace_u32(dt, chosen, "apple,aop-handoff-version", 1) ||
+-            fdt_setprop_inplace_u32(dt, chosen, "apple,aop-handoff-selected", aop_selected) ||
+-            fdt_setprop_inplace_u32(dt, chosen, "apple,aop-handoff-stable", aop_stable))
+-            bail("FDT: couldn't publish the AOP handoff certificate\n");
+-        printf("WARM: AOP handoff certificate v1 selected=%#x stable=%#x\n", aop_selected,
+-               aop_stable);
++    /* Without a clean AOP the driver must not start it.  Taking the node out
++     * needs no room in the packed tree. */
++    if (warm_aop_failed()) {
++        int aop = fdt_path_offset(dt, "/soc/aop@210800000");
++        if (aop < 0 || fdt_nop_node(dt, aop))
++            bail("FDT: couldn't take out the AOP that is not in its cold state\n");
++        printf("WARM: AOP not in its cold state, left out of the device tree\n");
+     }
+ #endif
+ 
+diff --git a/src/warm_aop.c b/src/warm_aop.c
+index ea29556..e541089 100644
+--- a/src/warm_aop.c
++++ b/src/warm_aop.c
+@@ -20,7 +20,9 @@
+  * already-stopped wrapper, isolate and drain both mailboxes, mask IRQ 0x10014,
+  * reset the SPI controller, stop every running periodic channel (channel 3
+  * first), reset it again, require a 150 ms quiet window, acknowledge and reset
+- * the private INTC.  The Linux driver remains the only firmware loader.
++ * the private INTC.  That is the state of a start by iBoot: a stopped AOP with
++ * nothing pending.  The Linux driver loads the firmware as on a cold start and
++ * needs to know nothing about the previous OS.
+  */
+ 
+ #define AOP_PATH "/arm-io/aop"
+@@ -87,10 +89,6 @@
+ /* ADT PMGR device IDs on S8000/S8003, in the proven observation order. */
+ static const u32 aop_domains[] = {44, 42, 47, 45, 46, 74};
+ 
+-static bool aop_certified;
+-static u32 aop_cert_selected;
+-static u32 aop_cert_stable;
+-
+ struct spi0_channel {
+     u32 ctl;
+     u32 route;
+@@ -309,6 +307,40 @@ static bool aop_release_state(u64 wrapper, u64 control)
+ }
+ 
+ /* Bit i: domain i was off on arrival and was switched on here. */
++/*
++ * The channels must stay stopped for the quiet window: one that restarts
++ * would fault in the new firmware.  Then drop what they left pending in the
++ * private interrupt controller and reset it.  Nothing can raise it again: the
++ * AOP's CPU is stopped and the SPI0 source had no running channel.
++ */
++static bool aop_finish(u64 wrapper, u32 selected, u32 stable)
++{
++    for (unsigned int sample = 0; sample < SPI0_QUIET_SAMPLES; sample++) {
++        if (sample)
++            mdelay(5);
++        bool quiet = spi0_faults_clear();
++        for (unsigned int channel = 0; quiet && channel < SPI0_CHANNELS; channel++)
++            if (selected & BIT(channel))
++                quiet = spi0_channel_verify(channel, stable & BIT(channel));
++        if (!quiet) {
++            printf("warm AOP: SPI0 changed in the quiet window, sample %u\n", sample);
++            return false;
++        }
++    }
++
++    write32(wrapper + AOP_INTC_ACK, AOP_INTC_SPI0);
++    (void)read32(wrapper + AOP_INTC_ACK);
++    write32(wrapper + AOP_INTC_RESET, 1);
++    (void)read32(wrapper + AOP_INTC_RESET);
++    write32(wrapper + AOP_INTC_RESET, 0);
++    if (read32(wrapper + AOP_INTC_RESET)) {
++        printf("warm AOP: INTC reset did not deassert\n");
++        return false;
++    }
++    return true;
++}
++
++static bool aop_failed;
+ static u32 aop_domains_forced;
+ 
+ static void aop_domain_release(size_t i, u32 saved)
+@@ -367,12 +399,9 @@ int warm_aop_normalize(void)
+     u32 selected = BIT(SPI0_MPU_CHANNEL), stable = 0;
+     int ret = -1;
+ 
+-    aop_certified = false;
+-    aop_cert_selected = 0;
+-    aop_cert_stable = 0;
+-
+     if (chip_id != S8003 || board_id != 0x10)
+         return 0;
++    aop_failed = true;
+     if (adt_path_offset_trace(adt, AOP_PATH, path) < 0 ||
+         adt_get_reg(adt, path, "reg", 0, &wrapper, NULL) < 0 ||
+         adt_get_reg(adt, path, "reg", 2, &control, NULL) < 0 ||
+@@ -438,22 +467,17 @@ int warm_aop_normalize(void)
+             goto out;
+         }
+ 
+-    /*
+-     * Stop here.  Linux owns the post-copy quiet window, old-SPI0 ACK and
+-     * private-INTC reset.  Running those here would certify a state that can
+-     * change again while Linux replaces and verifies the AOP SRAM image.
+-     */
+     if ((read32(wrapper + AOP_CPU_CONTROL) & AOP_CPU_RUN) || read32(control) ||
+         ((read32(wrapper + AOP_INBOX_CTRL) | read32(wrapper + AOP_OUTBOX_CTRL)) &
+          AOP_MBOX_FAULTS)) {
+         printf("warm AOP: wrapper changed before release\n");
+         goto out;
+     }
+-    printf("warm AOP: certified pre-copy stopped state; selected=%#x stable=%#x\n",
++    if (!aop_finish(wrapper, selected, stable))
++        goto out;
++    printf("warm AOP: stopped, quiet and reset, as on a cold start; selected=%#x stable=%#x\n",
+            selected, stable);
+-    aop_cert_selected = selected;
+-    aop_cert_stable = stable;
+-    aop_certified = true;
++    aop_failed = false;
+     ret = 1;
+ 
+ out:
+@@ -461,11 +485,7 @@ out:
+     return ret;
+ }
+ 
+-bool warm_aop_get_certificate(u32 *selected, u32 *stable)
++bool warm_aop_failed(void)
+ {
+-    if (!aop_certified)
+-        return false;
+-    *selected = aop_cert_selected;
+-    *stable = aop_cert_stable;
+-    return true;
++    return aop_failed;
+ }
+diff --git a/src/warm_quiesce.h b/src/warm_quiesce.h
+index 29f9387..83d06f8 100644
+--- a/src/warm_quiesce.h
++++ b/src/warm_quiesce.h
+@@ -33,10 +33,8 @@ void warm_quiesce(void);
+ 
+ /* J71t: turn XNU's quiesced AOP/SPI0 handoff into the cold loader state. */
+ int warm_aop_normalize(void);
+-
+-/* A successful J71t normalization is carried to Linux in /chosen so the
+- * driver can finish the proven post-copy half of the handoff. */
+-bool warm_aop_get_certificate(u32 *selected, u32 *stable);
++/* The step ran and did not reach that state. */
++bool warm_aop_failed(void);
+ 
+ /*
+  * Puts back the PCIe application clock only, the one clock source the storage
+-- 
+2.49.0
+

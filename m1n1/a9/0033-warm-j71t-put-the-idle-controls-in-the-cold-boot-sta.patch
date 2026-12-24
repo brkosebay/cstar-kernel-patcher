@@ -1,0 +1,110 @@
+From e47ff1ef270847fd4b360153d3f9194c2f74004d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:42:02 +0200
+Subject: [PATCH 33/36] warm: j71t: put the idle controls in the cold-boot
+ state
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A warm entry skips init_cpu(), so Linux inherits the ACC_CFG and
+CYC_OVRD that iOS left. With deep sleep on, a core that powers down in
+WFI restarts in the resident monitor and not in Linux. Write the values
+init_cpu() uses on each core, as the first lines of the J71t table.
+
+The kernel writes the same values on this entry and prints what it
+inherited, so its line shows whether this was complete.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ Makefile              |  2 +-
+ src/warm_board_j71t.c | 36 ++++++++++++++++++++++++++++++++++++
+ src/warm_table.c      |  1 +
+ src/warm_table.h      |  2 ++
+ 4 files changed, 40 insertions(+), 1 deletion(-)
+ create mode 100644 src/warm_board_j71t.c
+
+diff --git a/Makefile b/Makefile
+index 939d16b..cdadf75 100644
+--- a/Makefile
++++ b/Makefile
+@@ -220,7 +220,7 @@ FP_OBJECTS := \
+ MONITOR_OBJS := build/monitor_stub.o
+ 
+ ifeq ($(WARM_ENTRY),1)
+-OBJECTS += warm_quiesce.o warm_table.o warm_aop.o cstar_plan.o cstar_loader.o
++OBJECTS += warm_quiesce.o warm_table.o warm_board_j71t.o warm_aop.o cstar_plan.o cstar_loader.o
+ endif
+ 
+ BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
+diff --git a/src/warm_board_j71t.c b/src/warm_board_j71t.c
+new file mode 100644
+index 0000000..fcd46a9
+--- /dev/null
++++ b/src/warm_board_j71t.c
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: MIT */
++
++#include "utils.h"
++#include "cpu_regs.h"
++#include "warm_table.h"
++
++/*
++ * iPad 5 Wi-Fi, J71t (S8003), entered from iOS 16.
++ *
++ * Add a line only with its evidence: the cold value, the value the previous OS
++ * leaves, and a flight that shows the kernel needs it.
++ *
++ * No line for the CPU voltage controller (APSC): a body that ran cpufreq_init()
++ * here stopped before Linux (commit adffd51, reverted by 7d9bfd6).
++ */
++static const struct warm_op j71t_ops[] = {
++    /*
++     * Idle controls, on each core, as init_cpu() leaves them on a cold start:
++     * no ACC deep sleep, branch predictor state kept; WFI stays powered and
++     * IRQ and FIQ wake it.  A core that powers down restarts in the resident
++     * monitor, not in Linux.  iOS 16.7.10 leaves CYC_OVRD 0x4 on both cores;
++     * ACC_CFG reads 0 at EL1, before and after a write.
++     */
++    WARM_PERCPU_WRITE(WARM_CPU_ACC_CFG, ACC_CFG_BP_SLEEP(3),
++                      ACC_CFG_DEEP_SLEEP | ACC_CFG_BP_SLEEP_MASK),
++    WARM_PERCPU_WRITE(WARM_CPU_CYC_OVRD, CYC_OVRD_WFI_MODE(2),
++                      CYC_OVRD_FIQ_MODE_MASK | CYC_OVRD_IRQ_MODE_MASK | CYC_OVRD_WFI_MODE_MASK |
++                          CYC_OVRD_DISABLE_WFI_RET),
++};
++
++const struct warm_board warm_board_j71t = {
++    .compatible = "J71tAP",
++    .cpus = 2,
++    .ops = j71t_ops,
++    .count = ARRAY_SIZE(j71t_ops),
++};
+diff --git a/src/warm_table.c b/src/warm_table.c
+index 9f84620..18ec814 100644
+--- a/src/warm_table.c
++++ b/src/warm_table.c
+@@ -9,6 +9,7 @@
+ #define WARM_CPU_TIMEOUT_US 100000
+ 
+ static const struct warm_board *const warm_boards[] = {
++    &warm_board_j71t,
+     NULL,
+ };
+ 
+diff --git a/src/warm_table.h b/src/warm_table.h
+index e5906a6..9b55ab3 100644
+--- a/src/warm_table.h
++++ b/src/warm_table.h
+@@ -50,6 +50,8 @@ struct warm_board {
+     size_t count;
+ };
+ 
++extern const struct warm_board warm_board_j71t;
++
+ /*
+  * Runs the table of the running board.  Returns the number of lines that
+  * changed something, or a negative value if a line could not be completed.
+-- 
+2.49.0
+

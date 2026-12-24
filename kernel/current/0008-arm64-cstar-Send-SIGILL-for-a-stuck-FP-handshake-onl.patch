@@ -1,0 +1,119 @@
+From b8fadf53d346415afdd367a905bb021f5d37d09d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 15:10:00 +0100
+Subject: [PATCH 08/11] arm64: cstar: Send SIGILL for a stuck FP handshake only
+ without progress
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A busybox "base64 file" on the iPod touch 6 got SIGILL from the FP trap
+guard once in about 1000 handshakes ("CSTAR: FP trap repeats at
+000000000045273c after handshake; sending SIGILL"); 40 repeats of the
+same command passed. The guard counted 64 traps at one PC within 2 ms
+from the first of them, per CPU, whatever the task did in between. The
+monitor turns EL0 FP off again after the interrupts it sees, so a loop
+of read(), SIMD at one PC and write(), whose writes raise interrupts,
+traps at that PC once per iteration, and 64 iterations can fit in 2 ms.
+The rate alone cannot tell that loop from a handshake that does not
+take effect.
+
+A handshake that does not take effect returns the task to the same
+instruction with nothing changed. Count only traps of the same task
+with the same user register set (a digest of x0-x30, sp, pc and pstate,
+taken in the trap path), 64 of them in a row, still within 2 ms. Any
+trap with different registers, from another task or after the window
+restarts the count. A task making progress changes its registers
+between traps, if only through the syscall return values and buffer
+pointers.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/mm/cstar.c | 60 ++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 45 insertions(+), 15 deletions(-)
+
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index 755c2dde0b22..fa26ed5f8271 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -281,9 +281,18 @@ struct cstar_sync_stats {
+ 	u64_stats_t failures;
+ };
+ static DEFINE_PER_CPU(struct cstar_sync_stats, cstar_sync_stats);
+-static DEFINE_PER_CPU(unsigned long, cstar_trap_pc);
+-static DEFINE_PER_CPU(u64, cstar_trap_since);
+-static DEFINE_PER_CPU(unsigned int, cstar_trap_repeats);
++/*
++ * No-progress detector for the FP trap: the task, a digest of its user
++ * register set (x0-x30, sp, pc, pstate) at the trap, when the run of
++ * identical traps started, and how long it is.
++ */
++struct cstar_trap_track {
++	struct task_struct *task;
++	u64 digest;
++	u64 since;
++	unsigned int repeats;
++};
++static DEFINE_PER_CPU(struct cstar_trap_track, cstar_trap_track);
+ 
+ static bool cstar_handshake(void)
+ {
+@@ -355,21 +364,42 @@ void cstar_fp_trap(struct pt_regs *regs)
+ 		return;
+ 	}
+ 
+-	/* 64 traps at one PC within 2 ms: the handshake is not taking effect. */
+-	preempt_disable();
+-	now = sched_clock();
+-	if (__this_cpu_read(cstar_trap_pc) != pc ||
+-	    now - __this_cpu_read(cstar_trap_since) > 2 * NSEC_PER_MSEC) {
+-		__this_cpu_write(cstar_trap_pc, pc);
+-		__this_cpu_write(cstar_trap_since, now);
+-		__this_cpu_write(cstar_trap_repeats, 0);
+-	} else if (__this_cpu_inc_return(cstar_trap_repeats) >= 64) {
+-		stuck = true;
++	/*
++	 * A handshake that does not take effect brings the task straight back
++	 * here with nothing changed: same task, same PC, same registers. A
++	 * task that makes progress between traps (the monitor disables EL0 FP
++	 * again after interrupts, so a loop of read(), SIMD at one PC and
++	 * write() traps at that PC once per iteration) changes its registers
++	 * on the way, if only the syscall return values and buffer pointers.
++	 * So only 64 identical traps in a row, within 2 ms, count as stuck.
++	 */
++	{
++		struct cstar_trap_track *t;
++		u64 digest = pc ^ ((u64)regs->pstate << 32);
++		unsigned int i;
++
++		for (i = 0; i < 31; i++)
++			digest = rol64(digest, 7) ^ regs->regs[i];
++		digest = rol64(digest, 7) ^ regs->sp;
++
++		preempt_disable();
++		t = this_cpu_ptr(&cstar_trap_track);
++		now = sched_clock();
++		if (t->task != current || t->digest != digest ||
++		    now - t->since > 2 * NSEC_PER_MSEC) {
++			t->task = current;
++			t->digest = digest;
++			t->since = now;
++			t->repeats = 0;
++		} else if (++t->repeats >= 64) {
++			t->task = NULL;
++			stuck = true;
++		}
++		preempt_enable();
+ 	}
+-	preempt_enable();
+ 
+ 	if (stuck) {
+-		pr_warn_once("CSTAR: FP trap repeats at %016lx after handshake; sending SIGILL\n", pc);
++		pr_warn_once("CSTAR: FP trap repeats at %016lx with unchanged registers after handshake; sending SIGILL\n", pc);
+ 		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
+ 	}
+ }
+-- 
+2.49.0
+
