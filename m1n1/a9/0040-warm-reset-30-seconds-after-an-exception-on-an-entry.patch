@@ -1,0 +1,120 @@
+From 2bad69430421197121b80dee1dc426ba3bc65914 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:07:22 +0200
+Subject: [PATCH 40/41] warm: reset 30 seconds after an exception on an entry
+ from Linux
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The exception screen waited for the 120 second watchdog without saying so,
+which looks like a hang that needs a forced restart. Shorten it to 30
+seconds once the exception is on the screen and say so there, and print
+whether the watchdog armed on the normal path.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/fb.c   | 4 +++-
+ src/fb.h   | 2 +-
+ src/main.c | 6 ++++--
+ src/wdt.c  | 5 +++--
+ src/wdt.h  | 2 +-
+ 5 files changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/src/fb.c b/src/fb.c
+index 1e53965..7db3de8 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -1145,7 +1145,7 @@ void fb_warm_show_fault(const struct warm_fault_context *ctx)
+     fb_update();
+ }
+ 
+-void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far)
++void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far, bool resets)
+ {
+     if (!warm_fb_console_active)
+         return;
+@@ -1168,6 +1168,8 @@ void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far)
+     warm_fb_draw_text(260, 885, elr_text, 1, (rgb_t){255, 255, 255});
+     warm_fb_draw_text(110, 945, "FAR", 1, (rgb_t){255, 150, 160});
+     warm_fb_draw_text(260, 945, far_text, 1, (rgb_t){255, 255, 255});
++    if (resets)
++        warm_fb_draw_text(110, 1005, "RESETS IN 30 SECONDS", 1, (rgb_t){255, 210, 80});
+     fb_update();
+ }
+ 
+diff --git a/src/fb.h b/src/fb.h
+index 72b0801..79f2efe 100644
+--- a/src/fb.h
++++ b/src/fb.h
+@@ -50,7 +50,7 @@ bool fb_warm_get_dart_reserve(u64 *base, size_t *size);
+ bool fb_warm_console_live(void);
+ bool fb_warm_prepare_linux_scanout(void);
+ void fb_warm_show_fault(const struct warm_fault_context *ctx);
+-void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far);
++void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far, bool resets);
+ void fb_shutdown(bool restore_logo);
+ void fb_reinit(void);
+ void fb_update(void);
+diff --git a/src/main.c b/src/main.c
+index a906673..1a854d6 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -189,7 +189,8 @@ __attribute__((noreturn)) void warm_debug_exception_minimal(u64 esr, u64 elr, u6
+     trace->fault_magic = 0x574652314641554cULL; /* WFR1FAUL */
+     __asm__ volatile("dsb sy" ::: "memory");
+ 
+-    fb_warm_show_fault_minimal(esr, elr, far);
++    /* Entered from Linux: long enough to read or photograph, then the way back */
++    fb_warm_show_fault_minimal(esr, elr, far, warm_linux_list_head() && wdt_arm(30));
+     warm_debug_stage(WARM_STAGE_ERR_EXCEPTION, WARM_COLOR_RED, 64);
+     while (1)
+         sysop("wfi");
+@@ -740,7 +741,8 @@ void m1n1_main(void)
+      * screen can be dark.  Keep a way back: Linux takes the watchdog over
+      * when it finds it running, a proxy host can disable it. */
+     if (warm_linux_list_head())
+-        wdt_arm(120);
++        printf("Primary WDT: %s\n", wdt_arm(120) ? "resets in 120 s unless Linux takes it over"
++                                                 : "does not arm");
+     warm_debug_stage(WARM_STAGE_WDT_DISABLED, WARM_COLOR_TEAL, 16);
+ 
+     /* The A7--A11 usb_complex_init() path already allocated and registered
+diff --git a/src/wdt.c b/src/wdt.c
+index cd54e7e..41160d6 100644
+--- a/src/wdt.c
++++ b/src/wdt.c
+@@ -49,13 +49,14 @@ void wdt_disable(void)
+ }
+ 
+ /* Resets the chip in this many seconds unless the next kernel takes the watchdog over. */
+-void wdt_arm(u32 seconds)
++bool wdt_arm(u32 seconds)
+ {
+     if (!wdt_base)
+-        return;
++        return false;
+     write32(wdt_base + WDT_ALARM, seconds * 24000000);
+     write32(wdt_base + WDT_COUNT, 0);
+     write32(wdt_base + WDT_CTL, 4);
++    return read32(wdt_base + WDT_CTL) & 4;
+ }
+ 
+ void wdt_reboot(void)
+diff --git a/src/wdt.h b/src/wdt.h
+index c0ff732..0c290d0 100644
+--- a/src/wdt.h
++++ b/src/wdt.h
+@@ -6,7 +6,7 @@
+ #include "types.h"
+ 
+ void wdt_disable(void);
+-void wdt_arm(u32 seconds);
++bool wdt_arm(u32 seconds);
+ void wdt_reboot(void);
+ 
+ #endif
+-- 
+2.49.0
+

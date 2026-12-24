@@ -5,7 +5,7 @@ Asahi.
 
 Base: `OrchardLinux/m1n1` `18670493a3b7` ("Merge orchard (15 patches)"). Apply with `git am` in `series` order.
 
-- `a9/`: 36 patches, branch `warm-entry-table` (head `e43e9d2`).
+- `a9/`: 41 patches, branch `warm-entry-table` (head `7668fed`).
 - `a8/`: 41 patches, branch `warm-entry-a8-1` (head `03f94d9`). Its `0001`–`0027` are the same commits as in `a9/`.
 
 "Ran: yes" means the commit was in a warm-entry body that ran on a device. It does not mean every step in it was
@@ -55,7 +55,12 @@ checked on its own. Sources: our flight ledger, experiment notes and flight logs
 | 0033 | `e47ff1e` | CPU idle controls from that table | yes, on both cores |
 | 0034 | `7e84aaa` | Release the CPU voltage controller iOS leaves off | yes |
 | 0035 | `b661279` | Leave the AOP as on a cold start; the driver needs no patch | yes |
-| 0036 | `e43e9d2` | Enter from a C\* Linux too, and hand on the SEP's buffers | SEP part yes; entry from Linux not run |
+| 0036 | `e43e9d2` | Enter from a C\* Linux too, and hand on the SEP's buffers | yes, both parts |
+| 0037 | `0b46a73` | Watchdog of 120 s after an entry from Linux, until Linux takes it over | yes; it has never had to reset the device |
+| 0038 | `8be1526` | Use the display as Linux leaves it | yes |
+| 0039 | `7777543` | Keep the storage controller at the address the previous system gave it. Linux's Wi-Fi window covered the fixed one, and the first read aborted | yes; the abort is gone |
+| 0040 | `2bad694` | Reset 30 s after an exception on an entry from Linux, and say so on the screen | in the body that ran; not needed yet |
+| 0041 | `7668fed` | Clear GPIO interrupts that iOS left latched. One start from iOS stalled in Linux's GPIO driver; this is the likely cause | in the body that ran; one good start since |
 
 ## a8 only (iPod touch 6)
 

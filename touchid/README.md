@@ -1,9 +1,9 @@
 # Touch ID after a start from iOS
 
 **Experimental.** On an iPad 5 (A9, iOS 16.7.16) the lock screen unlocks with a finger that was enrolled in iOS,
-without the iOS passcode and without enrolling again. This ran on one start, on 24 December 2026, with the two
-drivers loaded as modules into the 7.3 C\* kernel. The service below was run by hand; its start at boot and the 7.4
-kernel with the drivers built in have not run yet.
+without the iOS passcode and without enrolling again. It worked on 24 December 2026 in three
+boots: on 7.3 with the two drivers loaded as modules, on 7.4 with the drivers built in and the service started at boot,
+and on 7.4 after a restart from Linux into Linux. Touch ID in iOS still worked afterwards.
 
 ## How it works
 
@@ -31,7 +31,7 @@ restored, so nothing here answers:
 - Adding, deleting and saving fingerprints is refused.
 - A SEP inherited from iOS is never booted again, and never gets a store that Linux owns.
 
-In the test sepOS did not ask. iOS started normally afterwards. Touch ID inside iOS has **not been checked** yet.
+In the tests sepOS did not ask. iOS started normally afterwards, and Touch ID inside iOS still worked.
 
 The driver has a flag to serve iOS's store (`SEP_A9_XART_RESUME`). It has never run, and nothing here uses it.
 
@@ -40,7 +40,7 @@ The driver has a flag to serve iOS's store (`SEP_A9_XART_RESUME`). It has never 
 - `kernel/`: the two patches of this step, the takeover in `sep-a9` and the start on an inherited sepOS in `mesa-a9`.
   They build on 43 more (iOS's fingers shared with Linux, and a sensor that can be restarted). Complete branches:
   - [`touch-id-a9-cstar`](https://github.com/brkosebay/linux/tree/touch-id-a9-cstar): with C\*, for a start from iOS.
-    The code that ran here, but as a 7.4 kernel, which has been built and not started yet.
+    Linux 7.4, the version that ran here.
   - [`touch-id-a9-main`](https://github.com/brkosebay/linux/tree/touch-id-a9-main): the Touch ID patches on Orchard
     main without C\*, for a start from DFU. Built, not started yet.
 - `userspace/sep-a9-inherited` and its service: runs only when m1n1 passed the buffers.

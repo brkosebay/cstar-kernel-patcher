@@ -10,10 +10,12 @@ On an iPad 5 with a jailbroken iOS 16.7, a tap in an app starts
 desktop. No DFU mode, no computer.
 
 - **Works:** both CPU cores, GPU, display, touch, Wi-Fi, Bluetooth, storage,
-  sensors, H.264 video, and Touch ID with the fingers enrolled in iOS (one
-  start so far).
-- **Being tested next:** Linux 7.4, Touch ID right from the start, and a
-  restart from Linux into Linux without going through iOS.
+  sensors, H.264 video, and Touch ID with the fingers enrolled in iOS, ready
+  at boot. Touch ID in iOS keeps working afterwards. This is Linux 7.4.
+- **New, done once:** restarting Linux into Linux without going through iOS.
+  About 40 seconds until it is back on Wi-Fi, Touch ID included.
+- **Being tested next:** many restarts in a row. Of the starts from iOS on 7.4
+  so far, one hung early in Linux; the likely cause is fixed (`m1n1/a9/0041`).
 - **Not done:** sound output is untested, suspend has passed one short cycle.
 - **Other devices:** the A8 (iPod touch 6) reaches a shell. Work in progress.
 
@@ -36,7 +38,7 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
 
 | Device | Chip | iOS, access | State |
 |---|---|---|---|
-| iPad 5 (J71t) | A9, 16K pages | 16.7.10 and 16.7.16, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Native display, sensors, H.264. Suspend passed one short cycle. Touch ID on one start ([touchid/](touchid/README.md)). Open: sound output untested |
+| iPad 5 (J71t) | A9, 16K pages | 16.7.10 and 16.7.16, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Native display, sensors, H.264. Suspend passed one short cycle. Touch ID ([touchid/](touchid/README.md)). Linux restarted into Linux once. Open: sound output untested |
 | iPod touch 6 (N102) | A8, 4K pages | 12.5.8, Amethyst | Shell over USB on one core, from RAM, with a computer. Open: storage, second core, install |
 
 - [docs/METHOD.md](docs/METHOD.md): how it works, and the evidence.
@@ -81,8 +83,9 @@ tools/cstar.py verify BUILD_DIR                      # options, and the monitor'
 
 Add the C\* fragment to the defconfig of the page size: `orchard_cstar.config`
 with `orchard_apple16k_defconfig` (A9), `orchard_cstar4k.config` with
-`orchard_apple4k_defconfig` (A7 and A8). The 4K kernel ran on the iPod touch 6
-as Linux 7.3; this 7.4 version is built and checked, not yet run. The 4K layout
+`orchard_apple4k_defconfig` (A7 and A8). The 16K kernel runs on the
+iPad 5 as Linux 7.4. The 4K kernel ran on the iPod touch 6 as Linux 7.3; its
+7.4 version is built and checked, not yet run. The 4K layout
 is written for the root table of iOS 12: Linux takes slots 1, 2 and 129 to 191
 of 256 and stops at entry when one of them is in use.
 

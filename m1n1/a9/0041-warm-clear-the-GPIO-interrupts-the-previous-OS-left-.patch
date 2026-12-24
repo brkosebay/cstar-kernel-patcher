@@ -1,0 +1,64 @@
+From 7668fed75693f87ee05eaf6c20ac4fdc22a17a83 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:15:06 +0200
+Subject: [PATCH 41/41] warm: clear the GPIO interrupts the previous OS left
+ latched
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Switching a pin's interrupt mode off keeps an edge it has already latched.
+A button or the touchscreen used while iOS stops leaves one behind; the
+kernel then connects the group's interrupt, finds no owner for the pin and
+the level interrupt never ends: CPU 0 stalls in the GPIO driver's probe.
+
+Acknowledge what is pending once all pins are off.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/warm_quiesce.c | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/src/warm_quiesce.c b/src/warm_quiesce.c
+index bde2f96..44d4d62 100644
+--- a/src/warm_quiesce.c
++++ b/src/warm_quiesce.c
+@@ -66,13 +66,27 @@ static int gpio_irqs_off_one(const char *path)
+             changed++;
+     }
+ 
+-    u32 pending = 0;
+-    for (u32 group = 0; group < GPIO_GROUPS; group++)
+-        for (u32 word = 0; word < (npins + 31) / 32; word++)
+-            if (read32(base + GPIO_PENDING(group, word)))
+-                pending++;
+-    printf("warm quiesce: %s: %u pins, %d switched to interrupt off, pending words nonzero: %u\n",
+-           path, npins, changed, pending);
++    /*
++     * Switching a pin off does not take back an interrupt it has latched: a
++     * button or the touchscreen used while the previous OS stops.  No pin is
++     * armed any more, so nobody will acknowledge it, and it holds the line of
++     * its group.  Write one to clear, as the kernel's driver does.
++     */
++    for (u32 group = 0; group < GPIO_GROUPS; group++) {
++        for (u32 word = 0; word < (npins + 31) / 32; word++) {
++            u64 reg = base + GPIO_PENDING(group, word);
++            u32 pending = read32(reg);
++            if (!pending)
++                continue;
++            write32(reg, pending);
++            u32 left = read32(reg);
++            printf("warm quiesce: %s group %u pins %u+: pending %#010x -> %#010x%s\n", path, group,
++                   word * 32, pending, left, left ? " (NOT clear)" : "");
++            if (left)
++                stuck = true;
++        }
++    }
++    printf("warm quiesce: %s: %u pins, %d switched to interrupt off\n", path, npins, changed);
+     return stuck ? -1 : changed;
+ }
+ 
+-- 
+2.49.0
+

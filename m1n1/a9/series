@@ -34,3 +34,8 @@
 0034-warm-j71t-release-the-CPU-voltage-controller-iOS-lea.patch
 0035-warm-aop-leave-the-AOP-as-on-a-cold-start-without-a-.patch
 0036-warm-enter-from-a-C-Linux-too-and-hand-on-the-SEP-s-.patch
+0037-warm-keep-a-watchdog-running-after-a-restart-from-Li.patch
+0038-warm-use-the-display-as-Linux-leaves-it.patch
+0039-apcie_nvme-keep-the-storage-controller-where-the-pre.patch
+0040-warm-reset-30-seconds-after-an-exception-on-an-entry.patch
+0041-warm-clear-the-GPIO-interrupts-the-previous-OS-left-.patch

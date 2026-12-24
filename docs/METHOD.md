@@ -54,7 +54,10 @@ Open on the A9:
 
 - Sound: the speaker card registers (23 November); playback from an iOS start
   is not recorded as tested.
-- No restart into another kernel.
+- Restart from Linux into Linux, through m1n1 and without iOS: done once, on
+  24 December **[device]**. Many in a row are not tested, and the test used a
+  small helper module that keeps the panel lit and arms the watchdog before the
+  jump; that still has to move into the kernel.
 - The daily Orchard kernel does not carry the option yet. One branch on the
   current Orchard kernel that serves both starts ran from iOS on 23 December
   **[device]**; its start from DFU is not flown.
@@ -68,7 +71,8 @@ Open on the A9:
   rescan clears for a moment. A disk request that completed then never released
   its slot. The fix is not in the patches here yet. Longer sleeps and wake by
   button are not tested.
-- Touch ID works after a start from iOS since 24 December, on one start so far. See
+- Touch ID works after a start from iOS since 24 December, and after a restart
+  from Linux. See
   [touchid/README.md](../touchid/README.md).
 - The camera driver loads; streaming was not tested (firmware file missing on
   the test system).

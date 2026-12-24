@@ -1,0 +1,130 @@
+From 77775439e7bbc06df130de98d1494da2338a17cb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:06:07 +0200
+Subject: [PATCH 39/41] apcie_nvme: keep the storage controller where the
+ previous OS put it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+After an entry from a running OS the other root ports still decode the
+windows that OS assigned. Linux puts the Wi-Fi port's window at
+0xc0300000-0xc07fffff on j71t, which covers the address this backend moves
+the storage controller to (0xc0500000): two ports claim the first register
+read and it ends in a synchronous abort (ESR 0x96000018).
+
+The controller has just answered at its inherited address when it was
+stopped, so keep that one. iOS and Linux both leave it at 0xc0000000. With
+no reachable controller the address stays 0xc0500000 as before.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/apcie_nvme.c | 35 +++++++++++++++++++++++++----------
+ 1 file changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/src/apcie_nvme.c b/src/apcie_nvme.c
+index ed0b7f8..2a1d603 100644
+--- a/src/apcie_nvme.c
++++ b/src/apcie_nvme.c
+@@ -136,9 +136,15 @@
+ #define DART_PTE_VALID              3
+ #define QUEUE_IOVA                  0x80010000
+ 
+-/* t8010.dtsi ranges: PCI 0xc0000000 is CPU 0x7c0000000 */
+-#define BAR_PCI 0xc0500000UL
+-#define BAR_CPU 0x7c0500000UL
++/*
++ * t8010.dtsi ranges: PCI 0xc0000000 is CPU 0x7c0000000. The controller sits at
++ * BAR_PCI_DEFAULT unless a warm entry finds it at an address that works.
++ */
++#define PCI_MEM         0xc0000000UL
++#define CPU_MEM         0x7c0000000UL
++#define BAR_PCI_DEFAULT 0xc0500000UL
++#define BAR_SIZE        0x4000
++#define BAR_CPU         (bar_pci - PCI_MEM + CPU_MEM)
+ 
+ #define ANS_REG_INIT         0x1800
+ #define ANS_REG_HMB_SIZE_REQ 0x1808
+@@ -301,6 +307,7 @@ struct queue {
+ 
+ static u64 cfg_base, port_base, nvmmu_base, rc_base, phy_base, phy_ip_base;
+ static u64 dart_base, gpio_base, hmb_base, hmb_size;
++static u64 bar_pci = BAR_PCI_DEFAULT;
+ static u32 perst_pin, clkreq_pin, doorbell_stride;
+ static u32 *tcbs, *tcb_table, *sgls;
+ static u64 *dart_l1, *dart_l2;
+@@ -311,9 +318,6 @@ static const struct apcie_soc *soc;
+ static u32 max_blocks;
+ 
+ #ifdef WARM_ENTRY
+-/* The endpoint's memory window as the root complex maps it */
+-#define PCI_MEM              0xc0000000UL
+-#define CPU_MEM              0x7c0000000UL
+ #define ANS_REG_FATAL        0x1910 /* the firmware's record of a fatal status */
+ #define ANS_REG_BFH          0x1b18 /* boot-from-host marker */
+ #define PMGR_PATH            "/arm-io/pmgr"
+@@ -820,7 +824,7 @@ static int setup_endpoint(void)
+ 
+     link_up = true;
+ 
+-    u32 window = (BAR_PCI >> 16) & 0xfff0;
++    u32 window = (bar_pci >> 16) & 0xfff0;
+     write32(root + 0x18, 0x00010100);
+     write32(root + 0x20, window << 16 | window);
+     set32(root + 0x04, 0x6);
+@@ -841,7 +845,7 @@ static int setup_endpoint(void)
+         return -1;
+     }
+ 
+-    write32(ep + 0x10, BAR_PCI | 0x4);
++    write32(ep + 0x10, bar_pci | 0x4);
+     write32(ep + 0x14, 0);
+     set32(ep + 0x04, 0x6);
+     mask32(ep + 0x0c, 0xff00, 0x4000);
+@@ -1351,7 +1355,7 @@ static void warm_dump(void)
+            ids, ecmd, bar0, bar1, pcie ? read32(ep + pcie + 0x08) : 0,
+            pcie ? read32(ep + pcie + 0x10) : 0);
+     warm_print_aer("01:00.0", ep);
+-    if (!(rcmd & 0x2) || !(ecmd & 0x2) || (bar0 & ~0xfU) != BAR_PCI || bar1) {
++    if (!(rcmd & 0x2) || !(ecmd & 0x2) || (bar0 & ~0xfU) != bar_pci || bar1) {
+         printf("apcie-nvme: dump: memory decoding off or BAR not ours: controller not read\n");
+         return;
+     }
+@@ -1452,6 +1456,15 @@ static int s8003_stop_inherited_controller(void)
+         printf("apcie-nvme: inherited controller does not answer: not reachable\n");
+         return 0;
+     }
++    /*
++     * It answers here, so no other root port claims this address: keep it. The
++     * other ports still decode the windows the previous OS gave them, and
++     * Linux's Wi-Fi window (0xc0300000-0xc07fffff on j71t) covers
++     * BAR_PCI_DEFAULT: two ports claiming a read end it in an abort.
++     * setup_endpoint() opens the one megabyte around it.
++     */
++    if ((pci & 0xfffff) + BAR_SIZE <= 0x100000)
++        bar_pci = pci;
+     if (!(cc & NVME_CC_EN) && !(csts & NVME_CSTS_RDY)) {
+         printf("apcie-nvme: inherited controller is disabled\n");
+         clear32(ep + 0x04, 0x4);
+@@ -1499,6 +1512,7 @@ static int s8003_stop_inherited_controller(void)
+ static bool warm_init(void)
+ {
+     warm_reset_pending = false;
++    bar_pci = BAR_PCI_DEFAULT;
+ 
+     STEP("PCIe clock");
+     if (warm_quiesce_pcie_clock() < 0) {
+@@ -1542,7 +1556,8 @@ static bool warm_init(void)
+     STEP("controller enable");
+     if (enable_controller())
+         goto fail;
+-    printf("apcie-nvme: controller ready (CSTS 0x%x)\n", read32(BAR_CPU + NVME_CSTS));
++    printf("apcie-nvme: controller ready at 0x%lx (CSTS 0x%x)\n", bar_pci,
++           read32(BAR_CPU + NVME_CSTS));
+     STEP("queues");
+     if (create_io_queues())
+         goto fail;
+-- 
+2.49.0
+

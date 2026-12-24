@@ -1,0 +1,81 @@
+From 8be152607665c8f03fb1f7391ff3457d4d3f0e9b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:01:42 +0200
+Subject: [PATCH 38/41] warm: use the display as Linux leaves it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Linux's display driver puts the pipe back in the state iBoot leaves
+before a restart. The entry from Linux looked for the translated plane of
+iOS, found none, had no console and gave the next kernel iBoot's landscape
+geometry, which its display driver refuses. Recognise the state, use the
+first bank for the console and pass the real geometry on.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ src/fb.c | 39 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/src/fb.c b/src/fb.c
+index d3067b5..1e53965 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ 
++#include "warm_linux.h"
+ #include "fb.h"
+ #include "adt.h"
+ #include "assert.h"
+@@ -1170,9 +1171,45 @@ void fb_warm_show_fault_minimal(u64 esr, u64 elr, u64 far)
+     fb_update();
+ }
+ 
++/*
++ * After a restart from Linux: its display driver has put the pipe back in the
++ * state iBoot leaves, the first bank by physical address with translation
++ * off. Nothing has to be handed off later. The boot arguments still describe
++ * the buffer as iBoot does; the next kernel compares the geometry with the
++ * live pipe, so give the real one.
++ */
++static bool warm_fb_cold_scanout(void)
++{
++    int path[8];
++    u64 adp, darts[2], vram;
++
++    if (adt_path_offset_trace(adt, "/vram", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &vram, NULL) < 0 ||
++        adt_path_offset_trace(adt, "/arm-io/disp0", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &adp, NULL) < 0 ||
++        adt_path_offset_trace(adt, "/arm-io/dart-disp0", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &darts[0], NULL) < 0 ||
++        adt_get_reg(adt, path, "reg", 1, &darts[1], NULL) < 0)
++        return false;
++
++    u32 base = read32(adp + WARM_ADP_BASE) & ~WARM_ADP_TAG;
++    u32 stride = read32(adp + WARM_ADP_STRIDE) & ~WARM_ADP_TAG;
++    u32 tcr = read32(darts[0] + WARM_DART_TCR) | read32(darts[1] + WARM_DART_TCR);
++    if (vram != cur_boot_args.video.base || base != (u32)vram || stride != 0x1800 ||
++        (tcr & WARM_DART_TCR_MASK)) {
++        printf("WARM fb: Linux left base=%#x stride=%#x tcr=%#x\n", base, stride, tcr);
++        return false;
++    }
++    cur_boot_args.video.width = 1536;
++    cur_boot_args.video.height = 2048;
++    cur_boot_args.video.stride = 0x1800;
++    printf("WARM fb: the pipe is as iBoot leaves it, bank 0 at %#lx\n", vram);
++    return true;
++}
++
+ bool fb_init_warm_live(void)
+ {
+-    if (!warm_fb_adopt_scanout())
++    if (warm_linux_list_head() ? !warm_fb_cold_scanout() : !warm_fb_adopt_scanout())
+         return false;
+ 
+     fb.hwptr = (void *)cur_boot_args.video.base;
+-- 
+2.49.0
+
