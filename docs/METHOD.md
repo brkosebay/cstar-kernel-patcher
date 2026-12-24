@@ -54,10 +54,17 @@ Open on the A9:
 
 - Sound: the speaker card registers (23 November); playback from an iOS start
   is not recorded as tested.
-- Restart from Linux into Linux, through m1n1 and without iOS: done once, on
-  24 December **[device]**. Many in a row are not tested, and the test used a
-  small helper module that keeps the panel lit and arms the watchdog before the
-  jump; that still has to move into the kernel.
+- Restart from Linux into Linux, through m1n1 and without iOS: tried three
+  times with the current patches on 24 December, two worked **[device]**. The
+  third hung after the old Linux had stopped, before the new one wrote anything
+  to disk. The watchdog reset the iPad (iOS records the reason `wdog`). The
+  cause is open; the same kernel starts from iOS. The test used a small helper
+  module that keeps the panel lit and arms the watchdog before the jump; that
+  still has to move into the kernel.
+- User space has 47 bits of addresses on 16K pages, the kernel half stays at
+  39. The monitor compares TCR only when it takes the FP handshake, so T0SZ
+  holds the inherited value there and the wide one otherwise. On 24 December:
+  3.7 million handshakes in one boot, none refused **[device]**.
 - The daily Orchard kernel does not carry the option yet. One branch on the
   current Orchard kernel that serves both starts ran from iOS on 23 December
   **[device]**; its start from DFU is not flown.

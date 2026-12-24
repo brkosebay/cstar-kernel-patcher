@@ -6,7 +6,7 @@ of CPACR, TTBR1, TCR, SCTLR or VBAR (EL1 or the EL12 alias) counts, also when ob
 A literal-pool word that happens to match fails the gate (fail closed) and has to be looked at.
 
 usage: llvm-objdump -d FILE | cstar-sysreg-scan.py inventory            # TSV: reg, access, function, address, word
-       llvm-objdump -d vmlinux | cstar-sysreg-scan.py vmlinux REPORT    # apply the vmlinux policy, exit 1 on a miss
+       llvm-objdump -d vmlinux | cstar-sysreg-scan.py vmlinux REPORT [user-va47]    # apply the vmlinux policy, exit 1 on a miss
        llvm-objdump -d x.ko | cstar-sysreg-scan.py module               # exit 1 on any scoped access
 
 Scope: every access (read or write) to CPACR; writes to TTBR1, TCR, SCTLR, VBAR. Reads of those four are neither
@@ -61,6 +61,17 @@ WRITE_ALLOW = {
     '__do_kernel_fault': 'SCTLR: MTE tag-fault recovery; the A9 has no MTE and cannot raise that fault',
 }
 
+# TCR_EL1 writers that exist only with ARM64_CSTAR_USER_VA_47. They change T0SZ and nothing else, with the empty root in
+# TTBR0: the wide value for user space, the inherited one while the identity map is in use. The gate puts the inherited
+# value back for the handshake.
+USER_VA_TCR = {
+    'setup_arch': 'cpu_uninstall_idmap: user space geometry on the boot CPU',
+    'secondary_start_kernel': 'cpu_uninstall_idmap: the same on a secondary CPU',
+    'cpu_install_idmap': 'inherited value for the identity map (restart through m1n1)',
+    'cpu_uninstall_idmap': 'user space geometry again',
+    'linear_map_split_to_ptes': 'both of the above around a wait in the identity map',
+}
+
 LINE = re.compile(r'^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} ){4}|[0-9a-f]{8})\s')
 SYM = re.compile(r'^[0-9a-f]+ <(.+)>:$')
 
@@ -102,10 +113,13 @@ def main():
         return 1 if hits else 0
     assert mode == 'vmlinux'
     report = open(sys.argv[2], 'w')
+    wide = 'user-va47' in sys.argv[3:]
     errors = []
     for reg, acc, sym, addr, word in hits:
         cp = reg.startswith('CPACR')
         allow = CPACR_ALLOW if cp else WRITE_ALLOW
+        if wide and reg == 'TCR_EL1' and sym in USER_VA_TCR:
+            allow = USER_VA_TCR
         ok = sym in allow
         if cp and sym == GATE and word != GATE_WORD:
             ok = False
@@ -116,6 +130,10 @@ def main():
     in_gate = [h for h in cpacr if h[2] == GATE]
     if len(in_gate) != 1 or in_gate[0][4] != GATE_WORD:
         errors.append(f'{GATE} must hold exactly one CPACR access, msr cpacr_el1, x0; found {len(in_gate)}')
+    gate_tcr = sum(h[0] == 'TCR_EL1' and h[2] == GATE for h in hits)
+    if gate_tcr != (2 if wide else 0):
+        errors.append(f'{GATE} must write TCR_EL1 {"twice (inherited value, then its own)" if wide else "never"}; '
+                      f'found {gate_tcr}')
     # Positive control: the matcher and the symbol attribution must find the known EL2-only accesses.
     for fn in ('init_el2', '__finalise_el2'):
         if not any(h[2] == fn for h in cpacr):

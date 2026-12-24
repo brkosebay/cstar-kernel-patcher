@@ -12,10 +12,14 @@ desktop. No DFU mode, no computer.
 - **Works:** both CPU cores, GPU, display, touch, Wi-Fi, Bluetooth, storage,
   sensors, H.264 video, and Touch ID with the fingers enrolled in iOS, ready
   at boot. Touch ID in iOS keeps working afterwards. This is Linux 7.4.
-- **New, done once:** restarting Linux into Linux without going through iOS.
-  About 40 seconds until it is back on Wi-Fi, Touch ID included.
-- **Being tested next:** many restarts in a row. Of the starts from iOS on 7.4
-  so far, one hung early in Linux; the likely cause is fixed (`m1n1/a9/0041`).
+- **New, not reliable yet:** restarting Linux into Linux without going through
+  iOS. It worked twice, with Touch ID, in about 40 seconds until it is back on
+  Wi-Fi. The third time it hung after the old Linux had stopped; the hardware
+  watchdog reset the iPad into iOS. The cause is not known yet.
+- **New:** programs get 47 bits of address space as with an ordinary 16K
+  kernel, up from 39. Ladybird did not start without it (`kernel/current/0012`).
+- Of the starts from iOS on 7.4 so far, one hung early in Linux; the likely
+  cause is fixed (`m1n1/a9/0041`).
 - **Not done:** sound output is untested, suspend has passed one short cycle.
 - **Other devices:** the A8 (iPod touch 6) reaches a shell. Work in progress.
 

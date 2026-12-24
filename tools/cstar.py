@@ -140,7 +140,8 @@ def cmd_verify(a):
         print('  ', b)
     failed |= bool(bad)
 
-    r = scan(objdump, build / 'vmlinux', ['vmlinux', os.devnull])
+    wide = '\nCONFIG_ARM64_CSTAR_USER_VA_47=y' in (build / '.config').read_text()
+    r = scan(objdump, build / 'vmlinux', ['vmlinux', os.devnull, *(['user-va47'] if wide else [])])
     print('vmlinux register rules:', 'ok' if not r.returncode else 'BROKEN')
     if r.returncode:
         print(r.stdout)

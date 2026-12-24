@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:40:16 +0200
+Subject: [PATCH] arm64: cstar: Give user space 47 bits of address space
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+C* runs with the TCR_EL1 of the previous OS, whose T0SZ leaves a process 39
+bits (512 GiB). Some programs reserve more than that: every page process of
+Ladybird reserves 4 TiB for typed array storage and aborts without it.
+
+The resident monitor compares TCR_EL1 only when it takes the FP handshake,
+and it never looks at TTBR0_EL1. So run with T0SZ for 47 bits, as an
+ordinary 16K kernel does, and put the inherited value back in the handshake
+gate, with the empty root in TTBR0 meanwhile. 39 and 47 bits both take
+three levels; only the root table of a process gets larger, 2048 entries
+instead of 8. The kernel half and its root stay as they are.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+---
+ arch/arm64/Kconfig                     | 13 +++++++++++++
+ arch/arm64/include/asm/cstar.h         |  5 +++++
+ arch/arm64/include/asm/memory.h        |  4 ++++
+ arch/arm64/include/asm/mmu_context.h   |  6 +++++-
+ arch/arm64/include/asm/pgalloc.h       |  2 +-
+ arch/arm64/include/asm/pgtable-hwdef.h |  5 +++++
+ arch/arm64/include/asm/pgtable.h       | 10 ++++++++++
+ arch/arm64/include/asm/processor.h     |  6 ++++++
+ arch/arm64/mm/cstar-gate.S             | 24 +++++++++++++++++++++++-
+ arch/arm64/mm/cstar.c                  | 14 +++++++++++---
+ 10 files changed, 83 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 8a5a0735108b..f7313db9ed33 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -1646,6 +1646,19 @@ config ARM64_CSTAR
+ 	  save and restore (CPU_PM). The only system sleep is suspend-to-idle,
+ 	  in which the cores wait in WFI as they do when idle.
+ 
++config ARM64_CSTAR_USER_VA_47
++	def_bool y
++	depends on ARM64_CSTAR && ARM64_16K_PAGES
++	help
++	  Give user space 47 bits of address space, as an ordinary kernel with
++	  16K pages does, although the inherited translation regime has 39.
++	  The monitor compares TCR_EL1 only when it takes the FP handshake, so
++	  T0SZ holds the inherited value there and the wide one otherwise.
++	  Three table levels cover both; the root table of a process grows
++	  from 64 bytes to one page. The kernel half stays at 39 bits.
++
++	  Not with 4K pages: there 47 bits would take a fourth level.
++
+ config ARM64_CSTAR_RESTART
+ 	bool "Restart a C* system through m1n1"
+ 	depends on ARM64_CSTAR && ARM64_16K_PAGES && SMP
+diff --git a/arch/arm64/include/asm/cstar.h b/arch/arm64/include/asm/cstar.h
+index 679a7ac69817..44edc61b9544 100644
+--- a/arch/arm64/include/asm/cstar.h
++++ b/arch/arm64/include/asm/cstar.h
+@@ -13,6 +13,11 @@
+  * later), 64 - 26 with 4K pages (XNU 12.4 on the A8). Linux indexes the
+  * inherited root with pgd_index() and the early mapper with va & ~PAGE_OFFSET;
+  * both hit the hardware slot only when VA_BITS = 64 - T1SZ.
++ *
++ * T0SZ is free between two handshakes: the monitor compares TCR_EL1 only there
++ * and never looks at TTBR0_EL1. With ARM64_CSTAR_USER_VA_47 it is 64 - 47
++ * whenever user tables can be installed, and the inherited 25 in the gate and
++ * while the identity map is in TTBR0 (boot, and the restart through m1n1).
+  */
+ #ifdef CONFIG_ARM64_CSTAR
+ #ifdef CONFIG_ARM64_4K_PAGES
+diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
+index 281d0db68c65..7538a8d61910 100644
+--- a/arch/arm64/include/asm/memory.h
++++ b/arch/arm64/include/asm/memory.h
+@@ -41,6 +41,10 @@
+  * VA_BITS - the maximum number of bits for virtual addresses.
+  */
+ #define VA_BITS			(CONFIG_ARM64_VA_BITS)
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++/* C*: user space is wider than the inherited kernel half, see asm/cstar.h */
++#define USER_VA_BITS		(47)
++#endif
+ #define _PAGE_OFFSET(va)	(-(UL(1) << (va)))
+ #define PAGE_OFFSET		(_PAGE_OFFSET(VA_BITS))
+ #define KIMAGE_VADDR		(MODULES_END)
+diff --git a/arch/arm64/include/asm/mmu_context.h b/arch/arm64/include/asm/mmu_context.h
+index e3d887b2eeea..818a21029218 100644
+--- a/arch/arm64/include/asm/mmu_context.h
++++ b/arch/arm64/include/asm/mmu_context.h
+@@ -66,7 +66,7 @@ static inline void cpu_switch_mm(pgd_t *pgd, struct mm_struct *mm)
+  */
+ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
+ {
+-#ifdef CONFIG_ARM64_CSTAR
++#if defined(CONFIG_ARM64_CSTAR) && !defined(CONFIG_ARM64_CSTAR_USER_VA_47)
+ 	BUILD_BUG_ON(IDMAP_VA_BITS != VA_BITS);
+ 	(void)t0sz;
+ #else
+@@ -100,7 +100,11 @@ static inline void cpu_uninstall_idmap(void)
+ 
+ 	cpu_set_reserved_ttbr0();
+ 	local_flush_tlb_all();
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++	__cpu_set_tcr_t0sz(TCR_T0SZ(USER_VA_BITS));
++#else
+ 	__cpu_set_tcr_t0sz(TCR_T0SZ(vabits_actual));
++#endif
+ 
+ 	if (mm != &init_mm && !system_uses_ttbr0_pan())
+ 		cpu_switch_mm(mm->pgd, mm);
+diff --git a/arch/arm64/include/asm/pgalloc.h b/arch/arm64/include/asm/pgalloc.h
+index 1b4509d3382c..7ffee8b744e5 100644
+--- a/arch/arm64/include/asm/pgalloc.h
++++ b/arch/arm64/include/asm/pgalloc.h
+@@ -17,7 +17,7 @@
+ #define __HAVE_ARCH_PUD_FREE
+ #include <asm-generic/pgalloc.h>
+ 
+-#define PGD_SIZE	(PTRS_PER_PGD * sizeof(pgd_t))
++#define PGD_SIZE	(PTRS_PER_USER_PGD * sizeof(pgd_t))
+ 
+ #if CONFIG_PGTABLE_LEVELS > 2
+ 
+diff --git a/arch/arm64/include/asm/pgtable-hwdef.h b/arch/arm64/include/asm/pgtable-hwdef.h
+index 0cc17f52cb97..9d03483e52cf 100644
+--- a/arch/arm64/include/asm/pgtable-hwdef.h
++++ b/arch/arm64/include/asm/pgtable-hwdef.h
+@@ -83,6 +83,11 @@
+ #define PGDIR_SIZE		(_AC(1, UL) << PGDIR_SHIFT)
+ #define PGDIR_MASK		(~(PGDIR_SIZE-1))
+ #define PTRS_PER_PGD		(1 << (VA_BITS - PGDIR_SHIFT))
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++#define PTRS_PER_USER_PGD	(1 << (USER_VA_BITS - PGDIR_SHIFT))
++#else
++#define PTRS_PER_USER_PGD	PTRS_PER_PGD
++#endif
+ 
+ /*
+  * Contiguous page definitions.
+diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
+index 41d9ece873c9..42d780701409 100644
+--- a/arch/arm64/include/asm/pgtable.h
++++ b/arch/arm64/include/asm/pgtable.h
+@@ -777,6 +777,16 @@ extern pgd_t idmap_pg_dir[];
+ extern pgd_t tramp_pg_dir[];
+ extern pgd_t reserved_pg_dir[];
+ 
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++/*
++ * The root table of a process has more entries than the inherited kernel root.
++ * Bit 55 selects between TTBR0 and TTBR1, whatever the tag says.
++ */
++#define pgd_index(a)	(((a) >> PGDIR_SHIFT) & \
++			 (((a) & BIT_ULL(55)) ? PTRS_PER_PGD - 1 : \
++						PTRS_PER_USER_PGD - 1))
++#endif
++
+ extern void set_swapper_pgd(pgd_t *pgdp, pgd_t pgd);
+ 
+ static inline bool in_swapper_pgdir(void *addr)
+diff --git a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
+index 481f1999f7c1..26e6c40263bd 100644
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -52,9 +52,15 @@
+  * TASK_UNMAPPED_BASE - the lower boundary of the mmap VM area.
+  */
+ 
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++#define DEFAULT_MAP_WINDOW_64	(UL(1) << USER_VA_BITS)
++#define TASK_SIZE_64		(UL(1) << USER_VA_BITS)
++#define TASK_SIZE_MAX		(UL(1) << USER_VA_BITS)
++#else
+ #define DEFAULT_MAP_WINDOW_64	(UL(1) << VA_BITS_MIN)
+ #define TASK_SIZE_64		(UL(1) << vabits_actual)
+ #define TASK_SIZE_MAX		(UL(1) << VA_BITS)
++#endif
+ 
+ #ifdef CONFIG_COMPAT
+ #if defined(CONFIG_ARM64_64K_PAGES) && defined(CONFIG_KUSER_HELPERS)
+diff --git a/arch/arm64/mm/cstar-gate.S b/arch/arm64/mm/cstar-gate.S
+index 2d093dea79b5..4b1deb3d1967 100644
+--- a/arch/arm64/mm/cstar-gate.S
++++ b/arch/arm64/mm/cstar-gate.S
+@@ -1,12 +1,20 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+- * cstar_cpacr_gate(x0 = inherited XNU VBAR_EL1)
++ * cstar_cpacr_gate(x0 = inherited XNU VBAR_EL1, x1 = inherited TCR_EL1,
++ *		    x2 = TTBR0_EL1 value of the empty reserved root)
+  *
+  * The FP-enable handshake of the original OS: `msr cpacr_el1, x0` with
+  * x0 = 0x300000, in exactly that encoding, with the inherited vector base
+  * installed around it.  This is the instruction sequence that was accepted
+  * on an iPad 5 (A9, iOS 16.7) on 2026-11-18.  All exceptions stay masked
+  * inside; there is no memory access between the two VBAR writes.
++ *
++ * Linux may run with a smaller T0SZ. The monitor wants the inherited TCR_EL1,
++ * so put it back around the handshake. The user root is not valid under that
++ * T0SZ: take it out first and put it back last, so that no speculative walk can
++ * read it with the wrong geometry. The empty root (ASID 0) leaves nothing in
++ * the TLB, and the entries of the user ASID are used again only under the T0SZ
++ * they were made with, so there is nothing to invalidate.
+  * CPACR_EL1 must never be read or written anywhere else.
+  */
+ #include <linux/linkage.h>
+@@ -18,6 +26,14 @@ SYM_FUNC_START(cstar_cpacr_gate)
+ 	mrs	x11, daif
+ 	msr	daifset, #0xf
+ 	isb
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++	mrs	x12, tcr_el1
++	mrs	x13, ttbr0_el1
++	msr	ttbr0_el1, x2
++	isb
++	msr	tcr_el1, x1
++	isb
++#endif
+ 	mrs	x9, vbar_el1
+ 	mov	x10, x0
+ 	mov	x0, #0x300000
+@@ -27,6 +43,12 @@ SYM_FUNC_START(cstar_cpacr_gate)
+ 	isb
+ 	msr	vbar_el1, x9
+ 	isb
++#ifdef CONFIG_ARM64_CSTAR_USER_VA_47
++	msr	tcr_el1, x12
++	isb
++	msr	ttbr0_el1, x13
++	isb
++#endif
+ 	msr	daif, x11
+ 	ret
+ SYM_FUNC_END(cstar_cpacr_gate)
+diff --git a/arch/arm64/mm/cstar.c b/arch/arm64/mm/cstar.c
+index 8449eda1ee94..216b25e8ec4d 100644
+--- a/arch/arm64/mm/cstar.c
++++ b/arch/arm64/mm/cstar.c
+@@ -270,8 +270,14 @@ late_initcall(cstar_verify_late);
+  * kernel.  It is issued lazily, from the EL0 FP/SIMD trap, and only while
+  * TTBR1, TCR and the low half of SCTLR still hold the inherited values: the
+  * monitor compares them on some handshakes and a mismatch cannot be recovered.
++ * T0SZ may be Linux's own; the gate puts the inherited one back for as long as
++ * the monitor looks.
+  */
+-asmlinkage void cstar_cpacr_gate(u64 xnu_vbar);
++asmlinkage void cstar_cpacr_gate(u64 xnu_vbar, u64 xnu_tcr, u64 empty_ttbr0);
++
++/* The bits of TCR_EL1 that may differ from the inherited value outside the gate */
++#define CSTAR_TCR_OWN	(IS_ENABLED(CONFIG_ARM64_CSTAR_USER_VA_47) ? \
++			 TCR_EL1_T0SZ_MASK : 0)
+ 
+ static atomic_long_t cstar_handshakes;
+ struct cstar_sync_stats {
+@@ -305,7 +311,8 @@ static bool cstar_handshake(void)
+ 	ttbr1 = read_sysreg(ttbr1_el1);
+ 	tcr = read_sysreg(tcr_el1);
+ 	sctlr = read_sysreg(sctlr_el1);
+-	if (ttbr1 != __cstar_regs.ttbr1 || tcr != __cstar_regs.tcr ||
++	if (ttbr1 != __cstar_regs.ttbr1 ||
++	    ((tcr ^ __cstar_regs.tcr) & ~CSTAR_TCR_OWN) ||
+ 	    (u32)sctlr != (u32)__cstar_regs.sctlr) {
+ 		cstar_state = CSTAR_BROKEN;
+ 		pr_warn("CSTAR BROKEN before handshake: TTBR1=%016llx TCR=%016llx SCTLR=%016llx\n",
+@@ -317,7 +324,8 @@ static bool cstar_handshake(void)
+ 		pr_warn("CSTAR first handshake: entering gate (cpu%d, %s[%d])\n",
+ 			raw_smp_processor_id(), current->comm, task_pid_nr(current));
+ 
+-	cstar_cpacr_gate(cstar_xnu_vbar);
++	cstar_cpacr_gate(cstar_xnu_vbar, __cstar_regs.tcr,
++			 phys_to_ttbr(__pa_symbol(reserved_pg_dir)));
+ 
+ 	n = atomic_long_inc_return(&cstar_handshakes);
+ 	if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 ||
+-- 
+2.49.0
+
