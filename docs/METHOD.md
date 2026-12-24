@@ -68,7 +68,8 @@ Open on the A9:
   rescan clears for a moment. A disk request that completed then never released
   its slot. The fix is not in the patches here yet. Longer sleeps and wake by
   button are not tested.
-- Touch ID: the SEP driver stays off after iOS. See "The SEP after iOS".
+- Touch ID works after a start from iOS since 24 December, on one start so far. See
+  [touchid/README.md](../touchid/README.md).
 - The camera driver loads; streaming was not tested (firmware file missing on
   the test system).
 - Sound playback and charging were not exercised on 23 December.
@@ -102,8 +103,9 @@ Read on 23 December after a start from iOS, with nothing sent to the SEP
 | both mailbox status words | `00023301` | both directions empty |
 | TZ0, TZ1 | ranges as in the device tree, locked | SEP memory still protected |
 
-XNU's shutdown path tells sepOS "shutdown" before the loader's hook runs. What
-sepOS does after that is not known, and these values do not decide it.
+XNU's shutdown path tells sepOS "shutdown" before the loader's hook runs. sepOS
+stays alive: on 24 December it answered the wake message, the keystore, the
+fingerprint service and a match, all through the buffers of iOS **[device]**.
 
 An earlier version of this page read them as a stopped SEP. That was wrong.
 State 4 is "clock-gated", and iOS leaves automatic clock gating on for this

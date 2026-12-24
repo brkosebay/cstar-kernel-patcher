@@ -16,7 +16,7 @@ Coordination: [OrchardLinux/orchard#994](https://github.com/OrchardLinux/orchard
 
 | Device | Chip | iOS, access | State |
 |---|---|---|---|
-| iPad 5 (J71t) | A9, 16K pages | 16.7.10 and 16.7.16, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Native display, sensors, H.264. Suspend passed one short cycle. Open: sound output untested, Touch ID |
+| iPad 5 (J71t) | A9, 16K pages | 16.7.10 and 16.7.16, Dopamine | Starts from a tap with no cable; both cores, NVMe root, GPU, Wi-Fi, Bluetooth, touch, AOP, charging. Native display, sensors, H.264. Suspend passed one short cycle. Touch ID on one start ([touchid/](touchid/README.md)). Open: sound output untested |
 | iPod touch 6 (N102) | A8, 4K pages | 12.5.8, Amethyst | Shell over USB on one core, from RAM, with a computer. Open: storage, second core, install |
 
 - [docs/METHOD.md](docs/METHOD.md): how it works, and the evidence.

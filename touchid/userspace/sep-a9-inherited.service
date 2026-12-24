@@ -1,0 +1,15 @@
+[Unit]
+Description=Touch ID after a start from iOS: take over the running Secure Enclave
+ConditionPathExists=/proc/device-tree/chosen/apple,cstar-sep-buffers
+After=systemd-udevd.service systemd-modules-load.service local-fs.target
+Before=fprintd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/sep-a9-inherited
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

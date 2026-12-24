@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Touch ID after a start from a running iOS: use the sepOS that iOS started.
+
+  sep-a9-inherited          take sepOS over, start the sensor, list iOS's fingers for fprintd, say "ready"
+  sep-a9-inherited --check  exit 0 when this boot was started from iOS with the SEP's buffers handed over
+
+No sepOS image, no ticket, no keybag, no passcode and no catacomb: sepOS holds all of that from iOS, unlocked as
+iOS left it.  The anti-replay store of iOS is never selected or served here.  If sepOS asks for it, the kernel does
+not answer and refuses every later request; this program then reports "failed".
+
+The state file is the one of sep-a9-bringup shared-state, which the lock screen reads.  Any failure leaves the
+password as the way in.
+"""
+import fcntl
+import glob
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+CHOSEN = "/proc/device-tree/chosen/apple,cstar-sep-buffers"
+RUN, STATE = "/run/sep-a9", "/run/sep-a9/shared-state"
+SYNC = "/usr/bin/sep-a9-fprint-sync"
+
+
+def ioc(direction, magic, number, size):
+    return direction << 30 | size << 16 | magic << 8 | number
+
+
+STATUS = struct.Struct("<IIiIIIIIIi6I")                 # struct sep_a9_status
+GET_STATUS, BOOT = ioc(2, 0xB2, 0x01, STATUS.size), ioc(1, 0xB2, 0x03, 16)
+SBIO_INIT = ioc(0, 0xB2, 0x06, 0)
+IDS_LEN = 8 + 5 * 144                                   # struct sep_bio_a9_identities5
+IDENTITIES_GET5 = ioc(2, 0xB1, 0x43, IDS_LEN)
+RUNNING, INHERITED, STORE_WANTED = 1 << 0, 1 << 18, 1 << 19
+
+
+class Failed(Exception):
+    pass
+
+
+def write_state(state, detail="", fingers=0):
+    detail = " ".join(str(detail).split())[:200]
+    os.makedirs(RUN, exist_ok=True)
+    os.chmod(RUN, 0o755)
+    fd, name = tempfile.mkstemp(dir=RUN, prefix=".shared-state-")
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(f"state={state}\ndetail={detail}\nfailed_attempts=0\nbackoff_seconds=0\nretries_allowed=0\n"
+                f"fingers={fingers}\n")
+    os.replace(name, STATE)
+    print(f"state={state} fingers={fingers} {detail}", flush=True)
+
+
+def flags(sep):
+    data = bytearray(STATUS.size)
+    fcntl.ioctl(sep, GET_STATUS, data)
+    value = STATUS.unpack(data)[1]
+    if not value & INHERITED:
+        raise Failed("sepOS was not taken over from iOS in this boot")
+    if value & STORE_WANTED:
+        raise Failed("the Secure Enclave asked for iOS's store; not answered, restart into iOS")
+    return value
+
+
+def start():
+    sep = os.open("/dev/sep-a9", os.O_RDWR | os.O_CLOEXEC)
+    if not flags(sep) & RUNNING:
+        fcntl.ioctl(sep, BOOT, bytes(16))
+    fcntl.ioctl(sep, SBIO_INIT)
+    flags(sep)
+
+    found = glob.glob("/sys/bus/spi/devices/*/prepare_sensor")
+    if len(found) != 1:
+        raise Failed(f"{len(found)} Touch ID sensors found")
+    folder = os.path.dirname(found[0])
+    with open(f"{folder}/session_ready") as f:
+        ready = f.read().strip() == "1"
+    if not ready:
+        with open(found[0], "w") as f:
+            f.write("1")
+    flags(sep)
+
+    bio = os.open("/dev/sep-bio", os.O_RDWR | os.O_CLOEXEC)
+    ids = bytearray(IDS_LEN)
+    fcntl.ioctl(bio, IDENTITIES_GET5, ids)
+    os.close(bio)                                       # fprintd needs the device, it has one user at a time
+    count = struct.unpack_from("<I", ids)[0]
+    return count, bytes(ids)
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        return 0 if os.path.exists(CHOSEN) else 1
+    if sys.argv[1:]:
+        print(__doc__)
+        return 2
+    if not os.path.exists(CHOSEN):
+        write_state("off", "not started from iOS, or its Secure Enclave buffers were not found")
+        return 1
+    try:
+        write_state("preparing", "taking over the Secure Enclave of iOS")
+        count, ids = start()
+        done = subprocess.run([sys.executable, "-B", "-I", SYNC, "--identities", "-"], input=ids,
+                              capture_output=True, timeout=60)
+        sys.stdout.write((done.stdout + done.stderr).decode("utf-8", "replace"))
+        if done.returncode:
+            raise Failed(f"listing the fingers for fprintd failed ({done.returncode})")
+        write_state("ready", "Touch ID of iOS", count)
+        return 0
+    except (OSError, Failed, subprocess.SubprocessError) as error:
+        subprocess.run([sys.executable, "-B", "-I", SYNC, "--clear"], capture_output=True)
+        write_state("failed", error)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -48,9 +48,9 @@ should go:
 SmartIO gets the same treatment as the AOP. Open question for both: where m1n1
 gets a clean copy of the firmware on the device.
 
-The SEP cannot be restarted, so its driver has to attach to a running one. The
-current Touch ID driver already handles the SEP going to sleep and waking, which
-is close to this case. To be checked.
+The SEP cannot be restarted, so its driver attaches to the running one. Done on
+the A9 ([touchid/](../touchid/README.md)); not merged into the Touch ID driver
+of Orchard.
 
 ### 3. A diff tool for layer 3
 

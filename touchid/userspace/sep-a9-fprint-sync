@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""fprintd's store entries for the fingers enrolled in iPadOS (Touch ID shared with iPadOS).
+
+  sep-a9-fprint-sync --identities FILE [--user NAME ...] [--dry-run] [--store DIR] [--root DIR]
+  sep-a9-fprint-sync --clear            [--user NAME ...] [--dry-run] [--store DIR] [--root DIR]
+
+In shared mode nobody enrols through fprintd: the fingers are iPadOS's.  fprintd lists and verifies only the
+prints in its own store, /var/lib/fprint/<user>/<driver>/<device-id>/<finger>, one serialized FpPrint per finger.
+For the aurora driver such a print carries nothing but the 16-byte identity UUID the enclave reports on a match,
+so this program writes one print per identity of the table sep-a9-bringup shared-unlock gave the kernel
+(struct sep_bio_a9_identities: u32 count, u32 0, then per slot 16 UUID bytes and a 128-byte NUL-padded name).
+FILE "-" reads the table from stdin.
+
+  --identities FILE  make the store hold exactly these identities (entries of fingers gone from iPadOS are
+                     removed, new ones added)
+  --clear            remove every entry this program wrote (shared mode off, unlock failed, next boot)
+  --user NAME        repeatable; default: every account with uid >= 1000 (not 65534) whose home exists
+  --dry-run          say what would change, change nothing
+  --store DIR        the fprintd store (default ROOT/var/lib/fprint)
+  --root DIR         read ROOT/etc/passwd and look for homes under ROOT (tests and fixture mode; default /)
+
+Fingers: iPadOS does not say which physical finger an identity is.  Slots are given in table order: right index,
+left index, right thumb, left thumb, right middle (then left middle, right ring, left ring, right little, left
+little).  A slot that holds a print this program did not write is skipped, never overwritten.  The driver
+matches by UUID, so the slot only names the entry; the iPadOS name is kept as the print's description.
+
+Ownership: <device dir>/.ipados (0600, JSON) lists every file this program wrote with the SHA-256 of what it
+wrote.  A file counts as ours only while its content still has that hash; anything else is never touched.
+fprintd's scanner takes only one-character file names, so the sidecar and the temporary files are invisible to it.
+
+The format, field by field, and where each value comes from: docs/sep/shared-mode-service.md, "fprintd's store".
+This program never sees a passcode or template data: only UUIDs and names.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import sys
+
+# libfprint aurora driver (patches/sep-userspace/libfprint-1.94.100-apple-sep.patch):
+# dev_class->id = FP_COMPONENT = "apple-sep" (fp_device_get_driver), and aurora_probe completes the probe with the
+# serial "apple-sep", which fpi_device_probe_complete stores as the device id (fp_device_get_device_id).
+DRIVER = "apple-sep"
+DEVICE_ID = "apple-sep"
+FPI_PRINT_RAW = 1               # libfprint/fpi-print.h: FPI_PRINT_UNDEFINED = 0, FPI_PRINT_RAW, FPI_PRINT_NBIS
+UUID_LEN, LABEL_LEN = 16, 128   # include/uapi/linux/apple-sep.h SEP_BIO_UUID_LEN, SEP_BIO_LABEL_LEN
+SIDECAR = ".ipados"
+SIDECAR_FORMAT = "sep-a9-fprint-sync 1"
+# FpFinger (libfprint/fp-print.h).  Table order first, then the rest.
+FINGERS = {1: "left-thumb", 2: "left-index-finger", 3: "left-middle-finger", 4: "left-ring-finger",
+           5: "left-little-finger", 6: "right-thumb", 7: "right-index-finger", 8: "right-middle-finger",
+           9: "right-ring-finger", 10: "right-little-finger"}
+SLOT_ORDER = (7, 2, 6, 1, 8, 3, 9, 4, 10, 5)
+USER_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\$?")
+
+EXIT_USAGE, EXIT_TABLE, EXIT_IO = 2, 3, 4
+
+
+class Refused(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------------------
+# GVariant, normal form, little endian (glib/gvariant-serialiser.c), just what an FpPrint needs.
+
+def gv_string(text):
+    data = text.encode("utf-8")
+    if b"\0" in data:
+        raise ValueError("a string with a NUL byte")
+    return data + b"\0"
+
+
+def gv_maybe_string(text):
+    """ms: Nothing is empty; Just is the string followed by one zero byte (a maybe of a non-fixed type)."""
+    return b"" if text is None else gv_string(text) + b"\0"
+
+
+def gv_variant(child, type_string):
+    """v: the child at offset 0, a zero byte, the child's type string."""
+    return child + b"\0" + type_string.encode("ascii")
+
+
+def gv_tuple(members):
+    """members: (alignment, fixed_size, bytes).  Every non-fixed member but the last gets a framing offset (its
+    end), stored after the body in reverse order, each as wide as the smallest of 1, 2, 4, 8 bytes that can
+    address the whole container (gvs_calculate_total_size)."""
+    body = bytearray()
+    ends = []
+    for index, (alignment, fixed, data) in enumerate(members):
+        body += bytes(-len(body) % alignment)
+        body += data
+        if not fixed and index != len(members) - 1:
+            ends.append(len(body))
+    for width, limit in ((1, 0xff), (2, 0xffff), (4, 0xffffffff), (8, 0xffffffffffffffff)):
+        if len(body) + width * len(ends) <= limit:
+            break
+    for end in reversed(ends):
+        body += end.to_bytes(width, "little")
+    return bytes(body)
+
+
+def serialize_print(finger, username, description, enroll_date, uuid):
+    """fp_print_serialize (libfprint/fp-print.c) for an FPI_PRINT_RAW print: "FP3" then the GVariant
+    (issbymsmsia{sv}v) = type, driver, device id, device-stored, finger, username, description, enrol date as a
+    julian day, an empty a{sv}, and the print data as g_variant_new_variant (data) inside the v member.  The
+    aurora driver's data is g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, uuid, 16, 1): ay."""
+    if len(uuid) != UUID_LEN:
+        raise ValueError("a UUID is 16 bytes")
+    data = gv_variant(gv_variant(bytes(uuid), "ay"), "v")
+    value = gv_tuple([
+        (4, True, struct.pack("<i", FPI_PRINT_RAW)),
+        (1, False, gv_string(DRIVER)),
+        (1, False, gv_string(DEVICE_ID)),
+        (1, True, b"\x01"),                                   # device_stored: the enclave holds the template
+        (1, True, bytes([finger])),
+        (1, False, gv_maybe_string(username)),
+        (1, False, gv_maybe_string(description)),
+        (4, True, struct.pack("<i", enroll_date.toordinal())),  # GDate julian day 1 = 0001-01-01 = ordinal 1
+        (8, False, b""),                                      # the unused a{sv}
+        (8, False, data),
+    ])
+    return b"FP3" + value
+
+
+# ---------------------------------------------------------------------------------------------------------
+
+def parse_identities(data):
+    """struct sep_bio_a9_identities of any slot count: [(uuid, name or None)] in table order."""
+    if len(data) < 8 or (len(data) - 8) % (UUID_LEN + LABEL_LEN):
+        raise Refused(f"not an identity table ({len(data)} bytes)")
+    slots = (len(data) - 8) // (UUID_LEN + LABEL_LEN)
+    count, reserved = struct.unpack_from("<II", data)
+    if not 1 <= slots <= 32 or count > slots or reserved:
+        raise Refused(f"not an identity table (slots={slots} count={count} reserved={reserved})")
+    if count > len(SLOT_ORDER):
+        raise Refused(f"{count} identities, fprintd has {len(SLOT_ORDER)} finger slots")
+    out = []
+    for index in range(count):
+        offset = 8 + index * (UUID_LEN + LABEL_LEN)
+        uuid = bytes(data[offset:offset + UUID_LEN])
+        label = bytes(data[offset + UUID_LEN:offset + UUID_LEN + LABEL_LEN]).split(b"\0", 1)[0]
+        if uuid == bytes(UUID_LEN):
+            raise Refused(f"identity {index} has an all-zero UUID")
+        if any(uuid == seen for seen, _ in out):
+            raise Refused("two identities share one UUID")
+        name = "".join(c for c in label.decode("utf-8", "replace") if c.isprintable()).strip()
+        out.append((uuid, name or None))
+    return out
+
+
+def passwd_users(root):
+    """Accounts of ROOT/etc/passwd: name -> (uid, home)."""
+    users = {}
+    if not (root / "etc/passwd").exists() and root != Path("/"):
+        return users        # a test root without accounts
+    for line in (root / "etc/passwd").read_text(encoding="utf-8", errors="replace").splitlines():
+        fields = line.split(":")
+        if len(fields) < 7 or not fields[2].isdigit():
+            continue
+        users.setdefault(fields[0], (int(fields[2]), fields[5]))
+    return users
+
+
+def pick_users(root, names):
+    users = passwd_users(root)
+    if names:
+        for name in names:
+            if not USER_RE.fullmatch(name) or name not in users:
+                raise Refused(f"no such account: {name!r}")
+        return list(dict.fromkeys(names))
+    out = []
+    for name, (uid, home) in users.items():
+        if uid < 1000 or uid == 65534 or not USER_RE.fullmatch(name) or not home.startswith("/") or home == "/":
+            continue
+        if (root / home.lstrip("/")).is_dir():
+            out.append(name)
+    return sorted(out)
+
+
+class Store:
+    """One user's device directory in fprintd's store, opened without following symlinks."""
+
+    def __init__(self, base, user, create, as_root):
+        self.user = user
+        self.as_root = as_root
+        self.fd = None
+        self.path = base / user / DRIVER / DEVICE_ID
+        fd = self._open(base, None, create)
+        for part in (user, DRIVER, DEVICE_ID):
+            if fd is None:
+                return
+            try:
+                child = self._open(part, fd, create)
+            finally:
+                os.close(fd)
+            fd = child
+        self.fd = fd
+
+    def _open(self, name, dir_fd, create):
+        """The directory NAME (relative to DIR_FD), made 0700 like fprintd's g_mkdir_with_parents (DIR_PERMS)
+        when CREATE.  None when it does not exist and CREATE is false.  A symlink is refused, not followed."""
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            return os.open(name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not create:
+                return None
+        except OSError as error:
+            raise Refused(f"{name}: not a plain directory ({os.strerror(error.errno)})") from None
+        os.mkdir(name, 0o700, dir_fd=dir_fd)
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        os.fchmod(fd, 0o700)
+        if self.as_root:
+            os.fchown(fd, 0, 0)
+        return fd
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def read(self, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
+        except FileNotFoundError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return b"\0not a regular file"
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+
+    def exists(self, name):
+        try:
+            os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def write(self, name, data, mode):
+        """Atomic: a temporary file fprintd's scanner ignores (longer than one character), fsync, rename."""
+        temporary = f".{name}.sep-a9-{os.getpid()}"
+        try:
+            os.unlink(temporary, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode,
+                     dir_fd=self.fd)
+        try:
+            os.fchmod(fd, mode)
+            if self.as_root:
+                os.fchown(fd, 0, 0)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            os.unlink(temporary, dir_fd=self.fd)
+            raise
+        os.close(fd)
+        os.rename(temporary, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        os.fsync(self.fd)
+
+    def remove(self, name):
+        try:
+            os.unlink(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+        os.fsync(self.fd)
+
+
+def read_sidecar(store):
+    """{slot: [sha256 hex, ...]} as last written; {} when there is none or it is not ours."""
+    data = store.read(SIDECAR)
+    if data is None:
+        return {}
+    try:
+        value = json.loads(data)
+        if value.get("format") != SIDECAR_FORMAT:
+            raise ValueError
+        out = {}
+        for key, entry in value["entries"].items():
+            slot = int(key, 16)
+            if slot in FINGERS and isinstance(entry.get("sha256"), list):
+                out[slot] = dict(entry, sha256=[str(h) for h in entry["sha256"]])
+        return out
+    except (ValueError, KeyError, AttributeError, TypeError):
+        print(f"fprint-sync: user={store.user}: {SIDECAR} is not readable; treating nothing as ours")
+        return {}
+
+
+def write_sidecar(store, entries):
+    if not entries:
+        store.remove(SIDECAR)
+        return
+    value = {"format": SIDECAR_FORMAT,
+             "note": "fprintd prints written by sep-a9-fprint-sync for fingers enrolled in iPadOS",
+             "entries": {format(slot, "x"): entry for slot, entry in sorted(entries.items())}}
+    store.write(SIDECAR, (json.dumps(value, indent=1, sort_keys=True) + "\n").encode(), 0o600)
+
+
+def sync_user(base, user, wanted, options, as_root, today):
+    """WANTED: [(uuid, name)] or None for --clear.  Returns (written, kept, removed, skipped_foreign)."""
+    create = wanted is not None and bool(wanted) and not options.dry_run
+    store = Store(base, user, create, as_root)
+    try:
+        if store.fd is None:
+            if wanted:
+                for index, (uuid, name) in enumerate(wanted):
+                    print(f"fprint-sync: user={user} would write slot={SLOT_ORDER[index]:x} "
+                          f"{FINGERS[SLOT_ORDER[index]]} uuid={uuid.hex()[:8]}… (dry run)")
+            return len(wanted or ()), 0, 0, 0
+        sidecar = read_sidecar(store)
+        owned = {}          # slot -> (sha256 of the file now, sidecar entry)
+        for slot, entry in sidecar.items():
+            data = store.read(format(slot, "x"))
+            if data is None:
+                print(f"fprint-sync: user={user} slot={slot:x} {FINGERS[slot]}: gone (removed outside this "
+                      "program); forgotten")
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if digest in entry["sha256"]:
+                owned[slot] = (digest, entry)
+            else:
+                print(f"fprint-sync: user={user} slot={slot:x} {FINGERS[slot]}: changed outside this program; "
+                      "not ours any more, left alone")
+        # Plan: identities in table order onto free slots in SLOT_ORDER; a foreign print keeps its slot.
+        plan = {}
+        free =[slot for slot in SLOT_ORDER if slot in owned or not store.exists(format(slot, "x"))]
+        foreign = len(SLOT_ORDER) - len(free)
+        for uuid, name in wanted or ():
+            if not free:
+                raise Refused(f"user {user}: no free fprintd finger slot left for identity {uuid.hex()[:8]}…")
+            slot = free.pop(0)
+            plan[slot] = (uuid, name)
+        written = kept = removed = 0
+        new_entries = {}
+        writes = []
+        for slot, (uuid, name) in plan.items():
+            if slot in owned and owned[slot][1].get("uuid") == uuid.hex() and owned[slot][1].get("name") == name:
+                kept += 1
+                new_entries[slot] = dict(owned[slot][1], sha256=[owned[slot][0]])
+                print(f"fprint-sync: user={user} slot={slot:x} {FINGERS[slot]} keep uuid={uuid.hex()[:8]}…")
+                continue
+            data = serialize_print(slot, user, name, today, uuid)
+            digest = hashlib.sha256(data).hexdigest()
+            writes.append((slot, data))
+            new_entries[slot] = {"uuid": uuid.hex(), "name": name, "sha256": [digest]}
+        stale = [slot for slot in owned if slot not in new_entries]
+        for slot, _ in writes:
+            print(f"fprint-sync: user={user} slot={slot:x} {FINGERS[slot]} write "
+                  f"uuid={new_entries[slot]['uuid'][:8]}…" + (" (dry run)" if options.dry_run else ""))
+        for slot in stale:
+            print(f"fprint-sync: user={user} slot={slot:x} {FINGERS[slot]} remove"
+                  + (" (dry run)" if options.dry_run else ""))
+        if options.dry_run:
+            return len(writes), kept, len(stale), foreign
+        if writes or stale:
+            # First a sidecar that owns both the old and the new content of every slot touched, so a crash in
+            # between never leaves a file of ours that the next run would take for a foreign one.
+            interim = {slot: dict(entry, sha256=list(entry["sha256"])) for slot, entry in new_entries.items()}
+            for slot, (digest, entry) in owned.items():
+                interim.setdefault(slot, dict(entry, sha256=[]))
+                interim[slot]["sha256"] = sorted(set(interim[slot]["sha256"]) | {digest})
+            write_sidecar(store, interim)
+            for slot, data in writes:
+                # fprintd's g_file_set_contents creates 0666 & ~umask: 0644 under the unit's default umask.
+                store.write(format(slot, "x"), data, 0o644)
+                written += 1
+            for slot in stale:
+                store.remove(format(slot, "x"))
+                removed += 1
+        write_sidecar(store, new_entries)
+        return written, kept, removed, foreign
+    finally:
+        store.close()
+        if not wanted:
+            tidy(base, user, options)
+
+
+def tidy(base, user, options):
+    """Like fprintd after its last print is deleted: drop the empty directories, device dir up to the user's."""
+    if options.dry_run:
+        return
+    for path in (base / user / DRIVER / DEVICE_ID, base / user / DRIVER, base / user):
+        try:
+            if path.is_symlink():
+                return
+            os.rmdir(path)
+        except OSError:
+            return
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--identities", metavar="FILE", help="identity table (struct sep_bio_a9_identities); - = stdin")
+    what.add_argument("--clear", action="store_true", help="remove every entry this program wrote")
+    parser.add_argument("--user", action="append", default=[], metavar="NAME")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--store", metavar="DIR")
+    parser.add_argument("--root", metavar="DIR", default="/")
+    options = parser.parse_args()
+    os.umask(0o077)
+    root = Path(options.root).resolve()
+    base = Path(options.store) if options.store else root / "var/lib/fprint"
+    real = root == Path("/") and options.store is None
+    as_root = os.geteuid() == 0
+    if real and not as_root and not options.dry_run:
+        print("fprint-sync: STOP: fprintd's store is root's; run as root")
+        return EXIT_IO
+    try:
+        wanted = None
+        if options.identities is not None:
+            data = sys.stdin.buffer.read() if options.identities == "-" else Path(options.identities).read_bytes()
+            wanted = parse_identities(data)
+        users = pick_users(root, options.user)
+        if wanted and not options.dry_run and not base.exists():
+            # systemd's StateDirectory=fprint with StateDirectoryMode=0700 makes it like this.
+            base.mkdir(mode=0o700, parents=True)
+            if as_root:
+                os.chown(base, 0, 0)
+        totals = [0, 0, 0, 0]
+        for user in users:
+            result = sync_user(base, user, wanted, options, as_root, datetime.date.today())
+            totals = [a + b for a, b in zip(totals, result)]
+    except Refused as error:
+        print(f"fprint-sync: STOP: {error}")
+        return EXIT_TABLE
+    except OSError as error:
+        print(f"fprint-sync: STOP: {error}")
+        return EXIT_IO
+    print(f"RESULT fprint-sync={'clear' if wanted is None else 'sync'} users={len(users)} "
+          f"identities={len(wanted or ())} written={totals[0]} kept={totals[1]} removed={totals[2]} "
+          f"foreign_slots={totals[3]}" + (" dry-run" if options.dry_run else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
